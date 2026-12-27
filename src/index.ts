@@ -1,15 +1,17 @@
 import {
   DEFAULT_BACKFILL_ID,
   computeQuotaPlan,
+  ensureLatest90DayHistory,
   fetchDailySnapshotWithNormalization,
   fetchGoldApiUsage,
   getProgressRows,
+  lookupOrFetchRateOnDate,
   runBackfillStep,
   runPreflightCheck,
   type FetchLike,
   type WorkerEnv
 } from "./backfill.ts";
-import { addDaysIso, getIstDateParts, getYesterdayIstDate, isValidIsoDate } from "./dateChunks.ts";
+import { MAX_HISTORY_RANGE_DAYS, addDaysIso, getIstDateParts, isValidIsoDate } from "./dateChunks.ts";
 
 export type Env = WorkerEnv;
 
@@ -264,56 +266,56 @@ export async function runScheduledTasks(
 ): Promise<{
   dailyGold: { ok: boolean; status: string };
   dailySilver: { ok: boolean; status: string };
+  latest90DayStatus: string;
   backfillStatus: string;
 }> {
   if (!env.GOLDAPI_API_KEY) {
     return {
       dailyGold: { ok: false, status: "NO_API_KEY" },
       dailySilver: { ok: false, status: "NO_API_KEY" },
+      latest90DayStatus: "NO_API_KEY",
       backfillStatus: "NO_API_KEY"
     };
   }
 
   const { dateIst, yearMonthIst } = getIstDateParts(now);
 
-  // PRIORITY 1: Always execute today's 10:00 AM IST Gold & Silver snapshots first.
-  const [dailyGold, dailySilver] = await Promise.all([
-    fetchDailySnapshotWithNormalization(env, "GOLD", "XAU", dateIst, yearMonthIst, fetchImpl, now.getTime()),
-    fetchDailySnapshotWithNormalization(env, "SILVER", "XAG", dateIst, yearMonthIst, fetchImpl, now.getTime())
-  ]);
+  // PRIORITY 1: Daily 10:00 AM IST Gold snapshot (XAU/INR?melt_price=true)
+  const dailyGold = await fetchDailySnapshotWithNormalization(
+    env,
+    "GOLD",
+    "XAU",
+    dateIst,
+    yearMonthIst,
+    fetchImpl,
+    now.getTime()
+  );
 
-  // PRIORITY 2: Run at most 1 bounded historical backfill chunk pair if preflight is verified and quota allows.
-  let backfillStatus = "SKIPPED_NOT_VERIFIED";
-  const progress = await getProgressRows(env.RATES_DB, DEFAULT_BACKFILL_ID);
-  const verified =
-    progress.GOLD?.preflight_verified === 1 &&
-    progress.SILVER?.preflight_verified === 1 &&
-    progress.GOLD.status !== "PAUSED_ERROR" &&
-    progress.SILVER.status !== "PAUSED_ERROR";
+  // PRIORITY 2: Daily 10:00 AM IST Silver snapshot (XAG/INR)
+  const dailySilver = await fetchDailySnapshotWithNormalization(
+    env,
+    "SILVER",
+    "XAG",
+    dateIst,
+    yearMonthIst,
+    fetchImpl,
+    now.getTime()
+  );
 
-  if (verified) {
-    const yesterdayIst = getYesterdayIstDate(now);
-    const pending =
-      progress.GOLD!.next_unprocessed_date <= yesterdayIst ||
-      progress.SILVER!.next_unprocessed_date <= yesterdayIst;
-    if (pending) {
-      const stepRes = await runBackfillStep(
-        env,
-        {
-          backfillId: DEFAULT_BACKFILL_ID,
-          maxChunkPairs: 1,
-          endDate: yesterdayIst,
-          now
-        },
-        fetchImpl
-      );
-      backfillStatus = stepRes.status;
-    } else {
-      backfillStatus = "COMPLETED";
-    }
-  }
+  // PRIORITY 3: Latest 90-day INR history when needed & monthly quota reserve permits.
+  // Never auto-imports from 2020 onwards.
+  const latest90Res = await ensureLatest90DayHistory(
+    env,
+    { now, reconcileStat: false },
+    fetchImpl
+  );
 
-  return { dailyGold, dailySilver, backfillStatus };
+  return {
+    dailyGold,
+    dailySilver,
+    latest90DayStatus: latest90Res.status,
+    backfillStatus: latest90Res.status
+  };
 }
 
 export async function handleRequest(
@@ -461,6 +463,47 @@ export async function handleRequest(
     });
   }
 
+  if (url.pathname === "/rates/on-date") {
+    const metalFilter = normalizeMetalFilter(url.searchParams.get("metal"));
+    if (metalFilter !== "GOLD" && metalFilter !== "SILVER") {
+      return jsonResponse(
+        { error: "invalid_metal", message: "Specify metal=GOLD (or XAU) or metal=SILVER (or XAG)." },
+        400,
+        true
+      );
+    }
+    const requestedDate = (url.searchParams.get("date") || "").trim();
+    if (!isValidIsoDate(requestedDate) || requestedDate > todayIst) {
+      return jsonResponse(
+        { error: "invalid_date", message: "Provide a valid past or current YYYY-MM-DD date." },
+        400,
+        true
+      );
+    }
+
+    const result = await lookupOrFetchRateOnDate(
+      env,
+      metalFilter,
+      requestedDate,
+      { now },
+      fetchImpl
+    );
+
+    const httpStatus = result.ok
+      ? 200
+      : result.status === "INVALID_DATE"
+        ? 400
+        : result.status === "QUOTA_PAUSED"
+          ? 429
+          : result.status === "UNAVAILABLE" || result.status === "UNAVAILABLE_WITH_PREVIOUS"
+            ? 404
+            : result.status === "CURRENCY_REJECTED" || result.status === "UPSTREAM_ERROR"
+              ? 502
+              : 503;
+
+    return jsonResponse(result, httpStatus, !result.ok);
+  }
+
   if (url.pathname === "/rates/history") {
     const metalFilter = normalizeMetalFilter(url.searchParams.get("metal"));
     if (!metalFilter) {
@@ -488,8 +531,10 @@ export async function handleRequest(
     if (fromParam) {
       defaultFrom = fromParam;
     } else {
-      const daysParam = parseInt(daysParamRaw || "90", 10);
-      const clampedDays = Number.isFinite(daysParam) ? Math.min(Math.max(daysParam, 1), 3650) : 90;
+      const daysParam = parseInt(daysParamRaw || String(MAX_HISTORY_RANGE_DAYS), 10);
+      const clampedDays = Number.isFinite(daysParam)
+        ? Math.min(Math.max(daysParam, 1), MAX_HISTORY_RANGE_DAYS)
+        : MAX_HISTORY_RANGE_DAYS;
       defaultFrom = addDaysIso(defaultTo, -(clampedDays - 1));
     }
 

@@ -149,8 +149,8 @@ export function normalizePricePayload(
     capturedTimestampMs?: number;
   }
 ): NormalizedRateRow | null {
-  if (data.currency && data.currency.toUpperCase() !== "INR") return null;
-  if (data.metal && data.metal.toUpperCase() !== expectedSymbol) return null;
+  if (!data.currency || data.currency.trim().toUpperCase() !== "INR") return null;
+  if (data.metal && data.metal.trim().toUpperCase() !== expectedSymbol) return null;
 
   const spotOz =
     validateFinitePositive(data.price_per_unit?.troy_ounce) ??
@@ -244,8 +244,8 @@ export function normalizeHistoricalRangeItem(
 ): NormalizedRateRow | null {
   const rateDate = extractIsoDateFromPayload(item);
   if (!rateDate) return null;
-  if (!item.currency || item.currency.toUpperCase() !== "INR") return null;
-  if (item.metal && item.metal.toUpperCase() !== expectedSymbol) return null;
+  if (!item.currency || item.currency.trim().toUpperCase() !== "INR") return null;
+  if (item.metal && item.metal.trim().toUpperCase() !== expectedSymbol) return null;
 
   return normalizePricePayload(metalType, expectedSymbol, item, rateDate, {
     dataType: "HISTORICAL_DAILY_REFERENCE",
@@ -254,18 +254,82 @@ export function normalizeHistoricalRangeItem(
   });
 }
 
-export function extractHistoryArray(rawJson: unknown): GoldApiPayload[] {
+export interface HistoryExtractionResult {
+  currencyRejected: boolean;
+  detectedCurrency: string | null;
+  items: GoldApiPayload[];
+}
+
+/**
+ * Extracts historical daily entries from GoldAPI `/api/history/{symbol}/INR` payloads.
+ * Supports `{ metal, currency, prices: [{ date, price }] }` as well as array/data/history/rates shapes.
+ * Strictly rejects responses where currency is non-INR (never silently treats USD as INR).
+ */
+export function extractHistoryResult(
+  rawJson: unknown,
+  expectedSymbol?: MetalSymbol
+): HistoryExtractionResult {
   if (Array.isArray(rawJson)) {
-    return rawJson.filter((x): x is GoldApiPayload => Boolean(x) && typeof x === "object");
+    const objs = rawJson.filter((x): x is GoldApiPayload => Boolean(x) && typeof x === "object");
+    const nonInr = objs.find(
+      (x) => typeof x.currency === "string" && x.currency.trim().toUpperCase() !== "INR"
+    );
+    return {
+      currencyRejected: Boolean(nonInr) && objs.every((x) => !x.currency || x.currency.trim().toUpperCase() !== "INR"),
+      detectedCurrency: nonInr?.currency ?? null,
+      items: objs
+    };
   }
   if (rawJson && typeof rawJson === "object") {
     const obj = rawJson as Record<string, unknown>;
-    const candidate = obj.data ?? obj.history ?? obj.rates ?? obj.items;
+    const envCurrency =
+      typeof obj.currency === "string" && obj.currency.trim() !== ""
+        ? obj.currency.trim().toUpperCase()
+        : null;
+    const envMetal =
+      typeof obj.metal === "string" && obj.metal.trim() !== ""
+        ? obj.metal.trim().toUpperCase()
+        : null;
+
+    if (envCurrency && envCurrency !== "INR") {
+      return { currencyRejected: true, detectedCurrency: envCurrency, items: [] };
+    }
+    if (expectedSymbol && envMetal && envMetal !== expectedSymbol) {
+      return { currencyRejected: false, detectedCurrency: envCurrency, items: [] };
+    }
+
+    const candidate = obj.prices ?? obj.data ?? obj.history ?? obj.rates ?? obj.items;
     if (Array.isArray(candidate)) {
-      return candidate.filter((x): x is GoldApiPayload => Boolean(x) && typeof x === "object");
+      const items = candidate
+        .filter((x): x is GoldApiPayload => Boolean(x) && typeof x === "object")
+        .map((item) => {
+          const itemCurrency =
+            typeof item.currency === "string" && item.currency.trim() !== ""
+              ? item.currency.trim().toUpperCase()
+              : envCurrency;
+          const itemMetal =
+            typeof item.metal === "string" && item.metal.trim() !== ""
+              ? item.metal.trim().toUpperCase()
+              : envMetal;
+          return {
+            ...item,
+            ...(itemCurrency ? { currency: itemCurrency } : {}),
+            ...(itemMetal ? { metal: itemMetal } : {})
+          };
+        });
+      const nonInr = items.find((x) => x.currency && x.currency.toUpperCase() !== "INR");
+      return {
+        currencyRejected: Boolean(nonInr) && items.every((x) => !x.currency || x.currency.toUpperCase() !== "INR"),
+        detectedCurrency: nonInr?.currency ?? envCurrency,
+        items
+      };
     }
   }
-  return [];
+  return { currencyRejected: false, detectedCurrency: null, items: [] };
+}
+
+export function extractHistoryArray(rawJson: unknown): GoldApiPayload[] {
+  return extractHistoryResult(rawJson).items;
 }
 
 /**

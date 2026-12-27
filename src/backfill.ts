@@ -1,12 +1,15 @@
 import {
+  MAX_HISTORY_RANGE_DAYS,
   addDaysIso,
   buildHistoricalChunks,
   getIstDateParts,
+  getLatest90DayRange,
   getYesterdayIstDate,
-  isValidIsoDate
+  isValidIsoDate,
+  validateHistoryRange
 } from "./dateChunks.ts";
 import {
-  extractHistoryArray,
+  extractHistoryResult,
   normalizeHistoricalRangeItem,
   normalizePricePayload,
   validatePreflightComparison,
@@ -116,12 +119,13 @@ export interface BackfillStepResult {
 }
 
 export const DEFAULT_BACKFILL_ID = "hist_2020_inr";
+export const LATEST_90D_HISTORY_ID = "latest_90d_inr";
 export const MAX_CONSECUTIVE_FAILURES = 3;
 
 export function getMonthlyLimit(env: Pick<WorkerEnv, "MONTHLY_REQUEST_LIMIT">): number {
   const parsed = parseInt(env.MONTHLY_REQUEST_LIMIT || "120", 10);
   if (!Number.isFinite(parsed)) return 120;
-  return Math.min(Math.max(parsed, 2), 140);
+  return Math.min(Math.max(parsed, 2), 145);
 }
 
 export async function getMonthlyRequestsMade(
@@ -502,6 +506,11 @@ export async function fetchDailySnapshotWithNormalization(
     return { ok: false, status: call.category };
   }
 
+  const rawCurrency = (call.payload as GoldApiPayload).currency;
+  if (!rawCurrency || String(rawCurrency).trim().toUpperCase() !== "INR") {
+    return { ok: false, status: "CURRENCY_REJECTED" };
+  }
+
   const normalized = normalizePricePayload(
     metalType,
     symbol,
@@ -519,6 +528,624 @@ export async function fetchDailySnapshotWithNormalization(
 
   await upsertDailySnapshot(env.RATES_DB, normalized, env.PROVIDER_NAME || "goldapi.io");
   return { ok: true, status: "STORED" };
+}
+
+export async function reconcileQuotaWithProviderStats(
+  env: Pick<WorkerEnv, "RATES_DB" | "GOLDAPI_API_KEY" | "MONTHLY_REQUEST_LIMIT">,
+  now: Date = new Date(),
+  fetchImpl: FetchLike = fetch
+): Promise<{
+  reconciled: boolean;
+  providerRequestsMonth: number | null;
+  quotaPlan: QuotaPlanSummary;
+}> {
+  const { yearMonthIst } = getIstDateParts(now);
+  const statsResp = await fetchGoldApiUsage(env, fetchImpl);
+  let providerRequestsMonth: number | null = null;
+  if (statsResp.ok && statsResp.stats) {
+    const raw = statsResp.stats.requests_month ?? statsResp.stats.requestsMonth;
+    if (typeof raw === "number" && Number.isFinite(raw) && raw >= 0) {
+      providerRequestsMonth = Math.floor(raw);
+      await env.RATES_DB
+        .prepare(
+          `INSERT INTO api_quota_usage (year_month_ist, requests_made, last_request_ms)
+           VALUES (?, ?, ?)
+           ON CONFLICT(year_month_ist) DO UPDATE SET
+             requests_made = MAX(requests_made, excluded.requests_made),
+             last_request_ms = excluded.last_request_ms`
+        )
+        .bind(yearMonthIst, providerRequestsMonth, now.getTime())
+        .run();
+    }
+  }
+  const quotaPlan = await computeQuotaPlan(env.RATES_DB, env, now);
+  return {
+    reconciled: providerRequestsMonth !== null,
+    providerRequestsMonth,
+    quotaPlan
+  };
+}
+
+export interface Latest90DaySyncResult {
+  status: "COMPLETED" | "ALREADY_CACHED" | "PAUSED_QUOTA" | "PARTIAL" | "ERROR";
+  from: string;
+  to: string;
+  inclusiveDays: number;
+  requestsUsed: number;
+  rowsUpserted: number;
+  quotaPlan: QuotaPlanSummary;
+  message: string;
+}
+
+/**
+ * Priority 3: Seeds/updates at most the latest 90 inclusive calendar days of INR Gold & Silver
+ * history from GoldAPI `/api/history/{XAU|XAG}/INR` when needed and monthly quota reserve allows.
+ * Never requests > 90 inclusive days and never auto-imports from 2020 onwards.
+ */
+export async function ensureLatest90DayHistory(
+  env: WorkerEnv,
+  options: {
+    now?: Date;
+    reconcileStat?: boolean;
+    retryBaseDelayMs?: number;
+  } = {},
+  fetchImpl: FetchLike = fetch
+): Promise<Latest90DaySyncResult> {
+  const now = options.now ?? new Date();
+  const retryBaseDelayMs = options.retryBaseDelayMs ?? 150;
+  const range = getLatest90DayRange(now);
+  const rangeCheck = validateHistoryRange(range.from, range.to, MAX_HISTORY_RANGE_DAYS);
+  const initialPlan = await computeQuotaPlan(env.RATES_DB, env, now);
+
+  if (!rangeCheck.ok) {
+    return {
+      status: "ERROR",
+      from: range.from,
+      to: range.to,
+      inclusiveDays: rangeCheck.inclusiveDays,
+      requestsUsed: 0,
+      rowsUpserted: 0,
+      quotaPlan: initialPlan,
+      message: rangeCheck.error ?? "Invalid 90-day range."
+    };
+  }
+
+  const progress = await getProgressRows(env.RATES_DB, LATEST_90D_HISTORY_ID);
+  const pendingTargets: Array<{ metalType: MetalType; symbol: MetalSymbol; fromDate: string }> = [];
+
+  for (const [metalType, symbol] of [
+    ["GOLD", "XAU"],
+    ["SILVER", "XAG"]
+  ] as const) {
+    const row = progress[metalType];
+    if (
+      row &&
+      row.status === "COMPLETED" &&
+      row.last_successful_date &&
+      row.last_successful_date >= addDaysIso(range.to, -1)
+    ) {
+      continue;
+    }
+    const lastSaved = row?.last_successful_date;
+    const candidateFrom =
+      lastSaved && lastSaved >= range.from && lastSaved < range.to
+        ? addDaysIso(lastSaved, 1)
+        : range.from;
+    const safeFrom =
+      validateHistoryRange(candidateFrom, range.to, MAX_HISTORY_RANGE_DAYS).ok
+        ? candidateFrom
+        : range.from;
+    pendingTargets.push({ metalType, symbol, fromDate: safeFrom });
+  }
+
+  if (pendingTargets.length === 0) {
+    return {
+      status: "ALREADY_CACHED",
+      from: range.from,
+      to: range.to,
+      inclusiveDays: range.inclusiveDays,
+      requestsUsed: 0,
+      rowsUpserted: 0,
+      quotaPlan: initialPlan,
+      message: `Latest 90-day Gold & Silver history (${range.from}..${range.to}) is already cached.`
+    };
+  }
+
+  let quotaPlan = initialPlan;
+  if (options.reconcileStat !== false && env.GOLDAPI_API_KEY) {
+    const rec = await reconcileQuotaWithProviderStats(env, now, fetchImpl);
+    quotaPlan = rec.quotaPlan;
+  }
+
+  if (quotaPlan.backfillRequestsAvailableThisMonth < pendingTargets.length) {
+    return {
+      status: "PAUSED_QUOTA",
+      from: range.from,
+      to: range.to,
+      inclusiveDays: range.inclusiveDays,
+      requestsUsed: 0,
+      rowsUpserted: 0,
+      quotaPlan,
+      message: `Paused optional 90-day history sync to preserve ${quotaPlan.dailyReserveNeeded} daily 10 AM IST calls.`
+    };
+  }
+
+  const limit = getMonthlyLimit(env);
+  let requestsUsed = 0;
+  let rowsUpserted = 0;
+  let hadFailure = false;
+  let hadCurrencyRejection = false;
+
+  for (const target of pendingTargets) {
+    const windowCheck = validateHistoryRange(target.fromDate, range.to, MAX_HISTORY_RANGE_DAYS);
+    if (!windowCheck.ok) {
+      hadFailure = true;
+      continue;
+    }
+
+    const slotOk = await consumeQuotaSlot(env.RATES_DB, quotaPlan.yearMonthIst, limit, now.getTime());
+    if (!slotOk) {
+      return {
+        status: "PAUSED_QUOTA",
+        from: range.from,
+        to: range.to,
+        inclusiveDays: range.inclusiveDays,
+        requestsUsed,
+        rowsUpserted,
+        quotaPlan: await computeQuotaPlan(env.RATES_DB, env, now),
+        message: "Monthly request guard reached before fetching 90-day history."
+      };
+    }
+    requestsUsed += 1;
+
+    const url = `https://www.goldapi.io/api/history/${target.symbol}/INR?from=${target.fromDate}&to=${range.to}`;
+    const call = await callGoldApiJson(url, env.GOLDAPI_API_KEY, fetchImpl, {
+      maxRetries: 1,
+      retryBaseDelayMs
+    });
+
+    if (!call.ok) {
+      hadFailure = true;
+      await saveProgressRow(env.RATES_DB, {
+        backfill_id: LATEST_90D_HISTORY_ID,
+        metal_type: target.metalType,
+        requested_start_date: range.from,
+        requested_end_date: range.to,
+        next_unprocessed_date: target.fromDate,
+        last_successful_date: progress[target.metalType]?.last_successful_date ?? null,
+        completed_chunk_count: progress[target.metalType]?.completed_chunk_count ?? 0,
+        failed_chunk_count: (progress[target.metalType]?.failed_chunk_count ?? 0) + 1,
+        consecutive_failures: (progress[target.metalType]?.consecutive_failures ?? 0) + 1,
+        status: call.category === "QUOTA_EXCEEDED" ? "PAUSED_QUOTA" : "IN_PROGRESS",
+        last_error_category: call.category,
+        last_error_message: call.message.slice(0, 300),
+        preflight_verified: 1,
+        preflight_summary_json: "",
+        updated_timestamp_ms: now.getTime()
+      });
+      continue;
+    }
+
+    const extracted = extractHistoryResult(call.payload, target.symbol);
+    if (extracted.currencyRejected) {
+      hadFailure = true;
+      hadCurrencyRejection = true;
+      continue;
+    }
+
+    const normalized = extracted.items
+      .map((item) => normalizeHistoricalRangeItem(target.metalType, target.symbol, item, now.getTime()))
+      .filter((r): r is NormalizedRateRow => r !== null);
+
+    rowsUpserted += await upsertHistoricalRows(env.RATES_DB, normalized);
+    await saveProgressRow(env.RATES_DB, {
+      backfill_id: LATEST_90D_HISTORY_ID,
+      metal_type: target.metalType,
+      requested_start_date: range.from,
+      requested_end_date: range.to,
+      next_unprocessed_date: addDaysIso(range.to, 1),
+      last_successful_date: range.to,
+      completed_chunk_count: (progress[target.metalType]?.completed_chunk_count ?? 0) + 1,
+      failed_chunk_count: progress[target.metalType]?.failed_chunk_count ?? 0,
+      consecutive_failures: 0,
+      status: "COMPLETED",
+      last_error_category: "",
+      last_error_message: "",
+      preflight_verified: 1,
+      preflight_summary_json: "",
+      updated_timestamp_ms: now.getTime()
+    });
+  }
+
+  const finalPlan = await computeQuotaPlan(env.RATES_DB, env, now);
+  return {
+    status: hadFailure ? (rowsUpserted > 0 ? "PARTIAL" : "ERROR") : "COMPLETED",
+    from: range.from,
+    to: range.to,
+    inclusiveDays: range.inclusiveDays,
+    requestsUsed,
+    rowsUpserted,
+    quotaPlan: finalPlan,
+    message: hadCurrencyRejection
+      ? "Rejected non-INR historical rate payload from provider."
+      : hadFailure
+        ? `Partial 90-day history sync: ${rowsUpserted} row(s) stored.`
+        : `Synced latest 90-day history (${range.from}..${range.to}): ${rowsUpserted} row(s) cached.`
+  };
+}
+
+export interface OnDateLookupSnapshot {
+  metal_type: MetalType;
+  snapshot_date_ist: string;
+  rate_date: string;
+  provider_timestamp_ms: number;
+  captured_timestamp_ms: number;
+  currency: "INR";
+  price_gram_24k: number | null;
+  price_gram_22k: number | null;
+  price_gram_20k: number | null;
+  price_gram_18k: number | null;
+  price_gram_14k: number | null;
+  price_gram_999: number | null;
+  provider_name: string;
+  response_status: string;
+  snapshot_version: number;
+  data_type: "DAILY_10AM_IST_SNAPSHOT" | "HISTORICAL_DAILY_REFERENCE";
+  source: string;
+  unit_basis: string;
+}
+
+export interface OnDateLookupResult {
+  ok: boolean;
+  status:
+    | "CACHED_DAILY"
+    | "CACHED_HISTORICAL"
+    | "FETCHED_AND_CACHED"
+    | "UNAVAILABLE_WITH_PREVIOUS"
+    | "UNAVAILABLE"
+    | "QUOTA_PAUSED"
+    | "CURRENCY_REJECTED"
+    | "INVALID_DATE"
+    | "NO_API_KEY"
+    | "UPSTREAM_ERROR";
+  requestedDate: string;
+  metalType: MetalType;
+  cacheHit: boolean;
+  goldApiCalled: boolean;
+  snapshot: OnDateLookupSnapshot | null;
+  previousAvailableSnapshot: OnDateLookupSnapshot | null;
+  quotaPlan: QuotaPlanSummary;
+  message: string;
+}
+
+function rowToOnDateSnapshot(
+  row: Record<string, unknown>,
+  metalType: MetalType,
+  isDaily: boolean
+): OnDateLookupSnapshot {
+  const rateDate = String(isDaily ? row.snapshot_date_ist : row.rate_date);
+  return {
+    metal_type: metalType,
+    snapshot_date_ist: rateDate,
+    rate_date: rateDate,
+    provider_timestamp_ms: Number(row.provider_timestamp_ms ?? 0),
+    captured_timestamp_ms: Number(row.captured_timestamp_ms ?? 0),
+    currency: "INR",
+    price_gram_24k: row.price_gram_24k != null ? Number(row.price_gram_24k) : null,
+    price_gram_22k: row.price_gram_22k != null ? Number(row.price_gram_22k) : null,
+    price_gram_20k: row.price_gram_20k != null ? Number(row.price_gram_20k) : null,
+    price_gram_18k: row.price_gram_18k != null ? Number(row.price_gram_18k) : null,
+    price_gram_14k: row.price_gram_14k != null ? Number(row.price_gram_14k) : null,
+    price_gram_999: row.price_gram_999 != null ? Number(row.price_gram_999) : null,
+    provider_name: String(isDaily ? (row.provider_name || "goldapi.io") : (row.source || "goldapi_single_date")),
+    response_status: String(row.response_status || "OK"),
+    snapshot_version: Number(row.snapshot_version ?? 1),
+    data_type: isDaily ? "DAILY_10AM_IST_SNAPSHOT" : "HISTORICAL_DAILY_REFERENCE",
+    source: isDaily ? "goldapi_live_10am_ist" : String(row.source || "goldapi_single_date"),
+    unit_basis: String(row.unit_basis || (isDaily ? "INR_PER_GRAM_PROVIDER" : "INR_PER_GRAM_FROM_TROY_OZ"))
+  };
+}
+
+function normalizedToOnDateSnapshot(row: NormalizedRateRow): OnDateLookupSnapshot {
+  return {
+    metal_type: row.metalType,
+    snapshot_date_ist: row.rateDate,
+    rate_date: row.rateDate,
+    provider_timestamp_ms: row.providerTimestampMs,
+    captured_timestamp_ms: row.capturedTimestampMs,
+    currency: "INR",
+    price_gram_24k: row.priceGram24k,
+    price_gram_22k: row.priceGram22k,
+    price_gram_20k: row.priceGram20k,
+    price_gram_18k: row.priceGram18k,
+    price_gram_14k: row.priceGram14k,
+    price_gram_999: row.priceGram999,
+    provider_name: row.source,
+    response_status: "OK",
+    snapshot_version: 1,
+    data_type: row.dataType,
+    source: row.source,
+    unit_basis: row.unitBasis
+  };
+}
+
+async function findCachedRateOnDate(
+  db: D1Database,
+  metalType: MetalType,
+  dateIso: string
+): Promise<{ snapshot: OnDateLookupSnapshot; isDaily: boolean } | null> {
+  const daily = await db
+    .prepare("SELECT * FROM daily_metal_rates WHERE metal_type = ? AND snapshot_date_ist = ? LIMIT 1")
+    .bind(metalType, dateIso)
+    .first<Record<string, unknown>>();
+  if (daily) {
+    return { snapshot: rowToOnDateSnapshot(daily, metalType, true), isDaily: true };
+  }
+  const hist = await db
+    .prepare(
+      `SELECT * FROM historical_daily_rates
+       WHERE metal_type = ? AND currency = 'INR' AND rate_date = ?
+       ORDER BY CASE WHEN source = 'goldapi_single_date' THEN 0 ELSE 1 END, snapshot_version DESC
+       LIMIT 1`
+    )
+    .bind(metalType, dateIso)
+    .first<Record<string, unknown>>();
+  if (hist) {
+    return { snapshot: rowToOnDateSnapshot(hist, metalType, false), isDaily: false };
+  }
+  return null;
+}
+
+async function findPreviousCachedSnapshot(
+  db: D1Database,
+  metalType: MetalType,
+  beforeDateIso: string
+): Promise<OnDateLookupSnapshot | null> {
+  const dailyPrev = await db
+    .prepare(
+      `SELECT * FROM daily_metal_rates
+       WHERE metal_type = ? AND snapshot_date_ist < ?
+       ORDER BY snapshot_date_ist DESC LIMIT 1`
+    )
+    .bind(metalType, beforeDateIso)
+    .first<Record<string, unknown>>();
+  const histPrev = await db
+    .prepare(
+      `SELECT * FROM historical_daily_rates
+       WHERE metal_type = ? AND currency = 'INR' AND rate_date < ?
+       ORDER BY rate_date DESC LIMIT 1`
+    )
+    .bind(metalType, beforeDateIso)
+    .first<Record<string, unknown>>();
+
+  const dailySnap = dailyPrev ? rowToOnDateSnapshot(dailyPrev, metalType, true) : null;
+  const histSnap = histPrev ? rowToOnDateSnapshot(histPrev, metalType, false) : null;
+  if (!dailySnap) return histSnap;
+  if (!histSnap) return dailySnap;
+  return dailySnap.rate_date >= histSnap.rate_date ? dailySnap : histSnap;
+}
+
+/**
+ * Priority 4: Looks up an INR rate for a specific ornament purchase date.
+ * - Reuses D1 cache across all family members & ornaments with 0 GoldAPI calls.
+ * - Preserves monthly quota for daily 10 AM IST Gold & Silver snapshots via /api/stat + reserve check.
+ * - Uses single historical INR endpoints (`?melt_price=true` for XAU).
+ * - Never fabricates missing dates; returns previous available market date if unavailable.
+ */
+export async function lookupOrFetchRateOnDate(
+  env: WorkerEnv,
+  metalType: MetalType,
+  requestedDate: string,
+  options: {
+    now?: Date;
+    reconcileStat?: boolean;
+    retryBaseDelayMs?: number;
+  } = {},
+  fetchImpl: FetchLike = fetch
+): Promise<OnDateLookupResult> {
+  const now = options.now ?? new Date();
+  const { dateIst: todayIst } = getIstDateParts(now);
+
+  if (!isValidIsoDate(requestedDate) || requestedDate > todayIst) {
+    const quotaPlan = await computeQuotaPlan(env.RATES_DB, env, now);
+    return {
+      ok: false,
+      status: "INVALID_DATE",
+      requestedDate,
+      metalType,
+      cacheHit: false,
+      goldApiCalled: false,
+      snapshot: null,
+      previousAvailableSnapshot: null,
+      quotaPlan,
+      message: `Invalid or future date "${requestedDate}".`
+    };
+  }
+
+  // 1. Reuse D1 cache across family members and ornaments
+  const cached = await findCachedRateOnDate(env.RATES_DB, metalType, requestedDate);
+  if (cached) {
+    const quotaPlan = await computeQuotaPlan(env.RATES_DB, env, now);
+    return {
+      ok: true,
+      status: cached.isDaily ? "CACHED_DAILY" : "CACHED_HISTORICAL",
+      requestedDate,
+      metalType,
+      cacheHit: true,
+      goldApiCalled: false,
+      snapshot: cached.snapshot,
+      previousAvailableSnapshot: null,
+      quotaPlan,
+      message: `Reused cached INR ${metalType} rate for ${requestedDate}.`
+    };
+  }
+
+  if (!env.GOLDAPI_API_KEY) {
+    const quotaPlan = await computeQuotaPlan(env.RATES_DB, env, now);
+    const prev = await findPreviousCachedSnapshot(env.RATES_DB, metalType, requestedDate);
+    return {
+      ok: false,
+      status: "NO_API_KEY",
+      requestedDate,
+      metalType,
+      cacheHit: false,
+      goldApiCalled: false,
+      snapshot: null,
+      previousAvailableSnapshot: prev,
+      quotaPlan,
+      message: "GOLDAPI_API_KEY secret is not configured."
+    };
+  }
+
+  // 2. Priority 1 & 2 quota protection (+ optional /api/stat reconciliation)
+  const quotaPlan =
+    options.reconcileStat !== false
+      ? (await reconcileQuotaWithProviderStats(env, now, fetchImpl)).quotaPlan
+      : await computeQuotaPlan(env.RATES_DB, env, now);
+
+  if (quotaPlan.backfillRequestsAvailableThisMonth < 1) {
+    const prev = await findPreviousCachedSnapshot(env.RATES_DB, metalType, requestedDate);
+    return {
+      ok: false,
+      status: "QUOTA_PAUSED",
+      requestedDate,
+      metalType,
+      cacheHit: false,
+      goldApiCalled: false,
+      snapshot: null,
+      previousAvailableSnapshot: prev,
+      quotaPlan,
+      message: `Paused optional purchase-date lookup to preserve ${quotaPlan.dailyReserveNeeded} daily 10 AM IST calls.`
+    };
+  }
+
+  const limit = getMonthlyLimit(env);
+  const slotOk = await consumeQuotaSlot(env.RATES_DB, quotaPlan.yearMonthIst, limit, now.getTime());
+  if (!slotOk) {
+    const prev = await findPreviousCachedSnapshot(env.RATES_DB, metalType, requestedDate);
+    return {
+      ok: false,
+      status: "QUOTA_PAUSED",
+      requestedDate,
+      metalType,
+      cacheHit: false,
+      goldApiCalled: false,
+      snapshot: null,
+      previousAvailableSnapshot: prev,
+      quotaPlan: await computeQuotaPlan(env.RATES_DB, env, now),
+      message: "Monthly request ceiling reached. Choose previous available date or manual rate."
+    };
+  }
+
+  // 3. Call exact INR single-date GoldAPI endpoint
+  const symbol: MetalSymbol = metalType === "GOLD" ? "XAU" : "XAG";
+  const url =
+    symbol === "XAU"
+      ? `https://www.goldapi.io/api/price/XAU/INR/${requestedDate}?melt_price=true`
+      : `https://www.goldapi.io/api/price/XAG/INR/${requestedDate}`;
+
+  const call = await callGoldApiJson(url, env.GOLDAPI_API_KEY, fetchImpl, {
+    maxRetries: 1,
+    retryBaseDelayMs: options.retryBaseDelayMs ?? 150
+  });
+  const postPlan = await computeQuotaPlan(env.RATES_DB, env, now);
+
+  if (!call.ok) {
+    if (call.category === "QUOTA_EXCEEDED") {
+      const prev = await findPreviousCachedSnapshot(env.RATES_DB, metalType, requestedDate);
+      return {
+        ok: false,
+        status: "QUOTA_PAUSED",
+        requestedDate,
+        metalType,
+        cacheHit: false,
+        goldApiCalled: true,
+        snapshot: null,
+        previousAvailableSnapshot: prev,
+        quotaPlan: postPlan,
+        message: call.message
+      };
+    }
+    if (call.status === 404 || call.status === 400 || call.status === 422) {
+      const prev = await findPreviousCachedSnapshot(env.RATES_DB, metalType, requestedDate);
+      return {
+        ok: false,
+        status: prev ? "UNAVAILABLE_WITH_PREVIOUS" : "UNAVAILABLE",
+        requestedDate,
+        metalType,
+        cacheHit: false,
+        goldApiCalled: true,
+        snapshot: null,
+        previousAvailableSnapshot: prev,
+        quotaPlan: postPlan,
+        message: `No GoldAPI market rate available for ${requestedDate}.`
+      };
+    }
+    const prev = await findPreviousCachedSnapshot(env.RATES_DB, metalType, requestedDate);
+    return {
+      ok: false,
+      status: "UPSTREAM_ERROR",
+      requestedDate,
+      metalType,
+      cacheHit: false,
+      goldApiCalled: true,
+      snapshot: null,
+      previousAvailableSnapshot: prev,
+      quotaPlan: postPlan,
+      message: call.message
+    };
+  }
+
+  const payload = call.payload as GoldApiPayload;
+  if (!payload || typeof payload !== "object" || !payload.currency || String(payload.currency).trim().toUpperCase() !== "INR") {
+    return {
+      ok: false,
+      status: "CURRENCY_REJECTED",
+      requestedDate,
+      metalType,
+      cacheHit: false,
+      goldApiCalled: true,
+      snapshot: null,
+      previousAvailableSnapshot: null,
+      quotaPlan: postPlan,
+      message: `Rejected non-INR GoldAPI response (${String(payload?.currency ?? "missing")}).`
+    };
+  }
+
+  const normalized = normalizePricePayload(metalType, symbol, payload, requestedDate, {
+    dataType: "HISTORICAL_DAILY_REFERENCE",
+    source: "goldapi_single_date",
+    capturedTimestampMs: now.getTime()
+  });
+  if (!normalized) {
+    const prev = await findPreviousCachedSnapshot(env.RATES_DB, metalType, requestedDate);
+    return {
+      ok: false,
+      status: prev ? "UNAVAILABLE_WITH_PREVIOUS" : "UNAVAILABLE",
+      requestedDate,
+      metalType,
+      cacheHit: false,
+      goldApiCalled: true,
+      snapshot: null,
+      previousAvailableSnapshot: prev,
+      quotaPlan: postPlan,
+      message: `No valid INR price returned for ${requestedDate}.`
+    };
+  }
+
+  await upsertHistoricalRows(env.RATES_DB, [normalized]);
+  return {
+    ok: true,
+    status: "FETCHED_AND_CACHED",
+    requestedDate,
+    metalType,
+    cacheHit: false,
+    goldApiCalled: true,
+    snapshot: normalizedToOnDateSnapshot(normalized),
+    previousAvailableSnapshot: null,
+    quotaPlan: postPlan,
+    message: `Fetched and cached INR ${metalType} rate for ${requestedDate}.`
+  };
 }
 
 /**
@@ -676,18 +1303,27 @@ export async function runPreflightCheck(
     { maxRetries: 1, retryBaseDelayMs }
   );
 
-  const goldRows = goldHistCall.ok
-    ? extractHistoryArray(goldHistCall.payload)
-        .map((item) => normalizeHistoricalRangeItem("GOLD", "XAU", item, now.getTime()))
-        .filter((r): r is NormalizedRateRow => r !== null)
-        .sort((a, b) => a.rateDate.localeCompare(b.rateDate))
-    : [];
-  const silverRows = silverHistCall.ok
-    ? extractHistoryArray(silverHistCall.payload)
-        .map((item) => normalizeHistoricalRangeItem("SILVER", "XAG", item, now.getTime()))
-        .filter((r): r is NormalizedRateRow => r !== null)
-        .sort((a, b) => a.rateDate.localeCompare(b.rateDate))
-    : [];
+  const goldExtract = goldHistCall.ok
+    ? extractHistoryResult(goldHistCall.payload, "XAU")
+    : { currencyRejected: false, detectedCurrency: null, items: [] };
+  const silverExtract = silverHistCall.ok
+    ? extractHistoryResult(silverHistCall.payload, "XAG")
+    : { currencyRejected: false, detectedCurrency: null, items: [] };
+
+  const goldRows =
+    goldHistCall.ok && !goldExtract.currencyRejected
+      ? goldExtract.items
+          .map((item) => normalizeHistoricalRangeItem("GOLD", "XAU", item, now.getTime()))
+          .filter((r): r is NormalizedRateRow => r !== null)
+          .sort((a, b) => a.rateDate.localeCompare(b.rateDate))
+      : [];
+  const silverRows =
+    silverHistCall.ok && !silverExtract.currencyRejected
+      ? silverExtract.items
+          .map((item) => normalizeHistoricalRangeItem("SILVER", "XAG", item, now.getTime()))
+          .filter((r): r is NormalizedRateRow => r !== null)
+          .sort((a, b) => a.rateDate.localeCompare(b.rateDate))
+      : [];
 
   if (!goldHistCall.ok || goldRows.length === 0) {
     const msg = !goldHistCall.ok
@@ -1131,7 +1767,25 @@ export async function runBackfillStep(
         continue;
       }
 
-      const normalized = extractHistoryArray(call.payload)
+      const extracted = extractHistoryResult(call.payload, target.symbol);
+      if (extracted.currencyRejected) {
+        pairHadQuotaOrFatalError = true;
+        const updated: BackfillProgressRow = {
+          ...currentRow,
+          requested_end_date: targetEndDate,
+          failed_chunk_count: currentRow.failed_chunk_count + 1,
+          consecutive_failures: currentRow.consecutive_failures + 1,
+          status: "PAUSED_ERROR",
+          last_error_category: "CURRENCY_REJECTED",
+          last_error_message: `Non-INR historical response rejected (${extracted.detectedCurrency}).`,
+          updated_timestamp_ms: now.getTime()
+        };
+        await saveProgressRow(env.RATES_DB, updated);
+        progress[target.metalType] = updated;
+        continue;
+      }
+
+      const normalized = extracted.items
         .map((item) => normalizeHistoricalRangeItem(target.metalType, target.symbol, item, now.getTime()))
         .filter((r): r is NormalizedRateRow => r !== null);
 

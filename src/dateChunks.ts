@@ -117,6 +117,44 @@ export function getIstDateParts(now: Date = new Date()): {
   };
 }
 
+export const MAX_HISTORY_RANGE_DAYS = 90;
+
+export function getLatest90DayRange(now: Date = new Date()): {
+  from: string;
+  to: string;
+  inclusiveDays: number;
+} {
+  const to = getYesterdayIstDate(now);
+  const from = addDaysIso(to, -(MAX_HISTORY_RANGE_DAYS - 1));
+  return {
+    from,
+    to,
+    inclusiveDays: diffInclusiveDays(from, to)
+  };
+}
+
+export function validateHistoryRange(
+  fromDate: string,
+  toDate: string,
+  maxInclusiveDays = MAX_HISTORY_RANGE_DAYS
+): { ok: boolean; inclusiveDays: number; error?: string } {
+  if (!isValidIsoDate(fromDate) || !isValidIsoDate(toDate)) {
+    return { ok: false, inclusiveDays: 0, error: "Invalid ISO calendar date (expected YYYY-MM-DD)." };
+  }
+  if (fromDate > toDate) {
+    return { ok: false, inclusiveDays: 0, error: "'from' date must not exceed 'to' date." };
+  }
+  const days = diffInclusiveDays(fromDate, toDate);
+  if (days < 1 || days > maxInclusiveDays) {
+    return {
+      ok: false,
+      inclusiveDays: days,
+      error: `Historical range ${fromDate}..${toDate} spans ${days} inclusive days, exceeding the ${maxInclusiveDays}-day GoldAPI limit.`
+    };
+  }
+  return { ok: true, inclusiveDays: days };
+}
+
 export function getYesterdayIstDate(now: Date = new Date()): string {
   const { dateIst } = getIstDateParts(now);
   return addDaysIso(dateIst, -1);
