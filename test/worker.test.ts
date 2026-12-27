@@ -25,7 +25,7 @@ import {
   runPreflightCheck,
   type WorkerEnv
 } from "../src/backfill.ts";
-import { handleRequest, runScheduledTasks } from "../src/index.ts";
+import { executeScheduledTrigger, handleRequest, runScheduledTasks } from "../src/index.ts";
 
 /**
  * Lightweight in-memory D1 simulator covering all SQL statements used by schema.sql, backfill.ts, and index.ts.
@@ -867,4 +867,160 @@ test("single-date purchase lookup uses ?melt_price=true for Gold INR, reuses D1 
   assert.equal(pausedLookup.ok, false);
   assert.equal(pausedLookup.status, "QUOTA_PAUSED");
   assert.equal(pausedLookup.previousAvailableSnapshot?.rate_date, "2024-02-14");
+});
+
+test("scheduled trigger logs structured execution JSON on success and failure without leaking secrets", async () => {
+  const db = new MockD1Database();
+  const secretKey = "super-secret-goldapi-token-value";
+  const env = makeEnv(db, { GOLDAPI_API_KEY: secretKey });
+  const dec27 = new Date("2026-12-27T04:30:00Z");
+
+  const infoLogs: string[] = [];
+  const errorLogs: string[] = [];
+  const fakeLogger = {
+    log: (msg?: unknown) => infoLogs.push(String(msg)),
+    error: (msg?: unknown) => errorLogs.push(String(msg))
+  };
+
+  // 1) Success run logs structured JSON with executionDate, taskName, statuses, and recordsProcessed
+  const okResult = await executeScheduledTrigger(
+    env,
+    { cron: "30 4 * * *", now: dec27 },
+    async (input) => {
+      const url = String(input);
+      if (url.includes("/price/XAU/INR")) {
+        return jsonResp({ metal: "XAU", currency: "INR", melt_price_per_gram: { "24k": 8100, "22k": 7425 } });
+      }
+      if (url.includes("/price/XAG/INR")) {
+        return jsonResp({ metal: "XAG", currency: "INR", price_per_unit: { gram: 101 } });
+      }
+      if (url.includes("/history/XAU/INR")) {
+        return jsonResp({ metal: "XAU", currency: "INR", prices: [{ date: "2026-12-26", price: 251938.16208 }] });
+      }
+      return jsonResp({ metal: "XAG", currency: "INR", prices: [{ date: "2026-12-26", price: 3110.34768 }] });
+    },
+    fakeLogger
+  );
+  assert.equal(okResult.recordsProcessed, 4);
+  assert.equal(infoLogs.length, 1);
+  assert.equal(errorLogs.length, 0);
+  const parsedOk = JSON.parse(infoLogs[0]) as Record<string, unknown>;
+  assert.equal(parsedOk.executionDate, "2026-12-27");
+  assert.equal(parsedOk.taskName, "daily_metal_rates_and_90d_catchup");
+  assert.equal(parsedOk.goldStatus, "STORED");
+  assert.equal(parsedOk.silverStatus, "STORED");
+  assert.equal(parsedOk.history90DayStatus, "COMPLETED");
+  assert.equal(parsedOk.recordsProcessed, 4);
+  assert.equal(parsedOk.ok, true);
+  assert.equal(infoLogs[0].includes(secretKey), false);
+
+  // 2) Upstream failure logs via console.error with errorDetails and zero secret leakage
+  const dbFail = new MockD1Database();
+  const failEnv = makeEnv(dbFail, { GOLDAPI_API_KEY: secretKey });
+  const failResult = await executeScheduledTrigger(
+    failEnv,
+    { cron: "30 4 * * *", now: dec27 },
+    async (input) => {
+      const url = String(input);
+      if (url.includes("/price/XAU/INR")) {
+        throw new Error(`Upstream failed with token ${secretKey}`);
+      }
+      if (url.includes("/price/XAG/INR")) {
+        return jsonResp({ metal: "XAG", currency: "INR", price_per_unit: { gram: 102 } });
+      }
+      if (url.includes("/history/XAU/INR")) {
+        return jsonResp({ metal: "XAU", currency: "INR", prices: [] });
+      }
+      return jsonResp({ metal: "XAG", currency: "INR", prices: [{ date: "2026-12-26", price: 3110.34768 }] });
+    },
+    fakeLogger
+  );
+  assert.equal(failResult.dailyGold.ok, false);
+  assert.equal(failResult.dailySilver.ok, true);
+  assert.equal(errorLogs.length, 1);
+  assert.equal(errorLogs[0].includes(secretKey), false);
+  const parsedErr = JSON.parse(errorLogs[0]) as Record<string, unknown>;
+  assert.equal(parsedErr.ok, false);
+  assert.equal(parsedErr.goldStatus, "NETWORK_ERROR");
+  assert.equal(parsedErr.silverStatus, "STORED");
+  assert.equal(parsedErr.history90DayStatus, "PARTIAL");
+  assert.ok(Array.isArray(parsedErr.errorDetails) && parsedErr.errorDetails.length >= 2);
+});
+
+test("ensureLatest90DayHistory runs next-day incremental catch-up without off-by-one skip and never marks empty/non-INR responses complete", async () => {
+  const db = new MockD1Database();
+  const env = makeEnv(db);
+  const dec27 = new Date("2026-12-27T04:30:00Z"); // yesterday = 2026-12-26
+  const dec28 = new Date("2026-12-28T04:30:00Z"); // yesterday = 2026-12-27
+
+  // Day 1: Seed rolling 90-day history through 2026-12-26
+  const day1 = await ensureLatest90DayHistory(
+    env,
+    { now: dec27, reconcileStat: false, retryBaseDelayMs: 0 },
+    async (input) => {
+      const url = String(input);
+      if (url.includes("/history/XAU/INR")) {
+        return jsonResp({ metal: "XAU", currency: "INR", prices: [{ date: "2026-12-26", price: 248827.8144 }] });
+      }
+      return jsonResp({ metal: "XAG", currency: "INR", prices: [{ date: "2026-12-26", price: 3110.34768 }] });
+    }
+  );
+  assert.equal(day1.status, "COMPLETED");
+  assert.equal(day1.rowsUpserted, 2);
+
+  // Day 2: Next-day run MUST NOT skip 2026-12-27 (fixes off-by-one addDaysIso(range.to, -1) bug)
+  const day2Urls: string[] = [];
+  const day2 = await ensureLatest90DayHistory(
+    env,
+    { now: dec28, reconcileStat: false, retryBaseDelayMs: 0 },
+    async (input) => {
+      const url = String(input);
+      day2Urls.push(url);
+      if (url.includes("/history/XAU/INR")) {
+        return jsonResp({ metal: "XAU", currency: "INR", prices: [{ date: "2026-12-27", price: 250000 }] });
+      }
+      return jsonResp({ metal: "XAG", currency: "INR", prices: [{ date: "2026-12-27", price: 3150 }] });
+    }
+  );
+  assert.equal(day2.status, "COMPLETED");
+  assert.equal(day2.requestsUsed, 2);
+  assert.ok(day2Urls.includes("https://www.goldapi.io/api/history/XAU/INR?from=2026-12-27&to=2026-12-27"));
+  assert.ok(day2Urls.includes("https://www.goldapi.io/api/history/XAG/INR?from=2026-12-27&to=2026-12-27"));
+  // Same day repeat after catch-up uses 0 requests
+  const day2Repeat = await ensureLatest90DayHistory(env, { now: dec28, reconcileStat: false, retryBaseDelayMs: 0 }, async () => {
+    throw new Error("Should not refetch after Dec 28 catch-up completed");
+  });
+  assert.equal(day2Repeat.status, "ALREADY_CACHED");
+
+  // Day 3: Empty/USD responses must NOT mark progress COMPLETED; retry succeeds once valid data returns
+  const dec29 = new Date("2026-12-29T04:30:00Z"); // yesterday = 2026-12-28
+  const day3Empty = await ensureLatest90DayHistory(
+    env,
+    { now: dec29, reconcileStat: false, retryBaseDelayMs: 0 },
+    async (input) => {
+      const url = String(input);
+      if (url.includes("/history/XAU/INR")) {
+        return jsonResp({ metal: "XAU", currency: "INR", prices: [] });
+      }
+      return jsonResp({ metal: "XAG", currency: "USD", prices: [{ date: "2026-12-28", price: 32 }] });
+    }
+  );
+  assert.equal(day3Empty.status, "ERROR");
+  assert.equal(day3Empty.rowsUpserted, 0);
+
+  // Subsequent retry on Dec 29 STILL fetches 2026-12-28 for both metals
+  const day3Retry = await ensureLatest90DayHistory(
+    env,
+    { now: dec29, reconcileStat: false, retryBaseDelayMs: 0 },
+    async (input) => {
+      const url = String(input);
+      assert.ok(url.includes("from=2026-12-28&to=2026-12-28"));
+      if (url.includes("/history/XAU/INR")) {
+        return jsonResp({ metal: "XAU", currency: "INR", prices: [{ date: "2026-12-28", price: 251000 }] });
+      }
+      return jsonResp({ metal: "XAG", currency: "INR", prices: [{ date: "2026-12-28", price: 3200 }] });
+    }
+  );
+  assert.equal(day3Retry.status, "COMPLETED");
+  assert.equal(day3Retry.rowsUpserted, 2);
 });
