@@ -1,39 +1,60 @@
-export interface Env {
-  RATES_DB: D1Database;
-  GOLDAPI_API_KEY: string; // Cloudflare Worker Secret (never hardcoded)
-  MONTHLY_REQUEST_LIMIT: string;
-  PROVIDER_NAME: string;
+import {
+  DEFAULT_BACKFILL_ID,
+  computeQuotaPlan,
+  fetchDailySnapshotWithNormalization,
+  fetchGoldApiUsage,
+  getProgressRows,
+  runBackfillStep,
+  runPreflightCheck,
+  type FetchLike,
+  type WorkerEnv
+} from "./backfill.ts";
+import { addDaysIso, getIstDateParts, getYesterdayIstDate, isValidIsoDate } from "./dateChunks.ts";
+
+export type Env = WorkerEnv;
+
+interface CombinedRateRecord {
+  metal_type: "GOLD" | "SILVER";
+  snapshot_date_ist: string;
+  rate_date: string;
+  provider_timestamp_ms: number;
+  captured_timestamp_ms: number;
+  currency: "INR";
+  price_gram_24k: number | null;
+  price_gram_22k: number | null;
+  price_gram_20k: number | null;
+  price_gram_18k: number | null;
+  price_gram_14k: number | null;
+  price_gram_999: number | null;
+  provider_name: string;
+  response_status: string;
+  snapshot_version: number;
+  data_type: "DAILY_10AM_IST_SNAPSHOT" | "HISTORICAL_DAILY_REFERENCE";
+  source: string;
+  unit_basis: string;
 }
 
-interface GoldApiResponse {
-  timestamp?: number;
-  metal?: string;
-  currency?: string;
-  price?: number;
-  price_gram_24k?: number;
-  price_gram_22k?: number;
-  price_gram_20k?: number;
-  price_gram_18k?: number;
-  price_gram_14k?: number;
-  price_gram_16k?: number;
-  price_gram_10k?: number;
+interface MonthlyAggregateRecord {
+  metal_type: "GOLD" | "SILVER";
+  year_month: string;
+  opening_date: string;
+  closing_date: string;
+  opening_rate_per_gram: number;
+  closing_rate_per_gram: number;
+  min_rate_per_gram: number;
+  max_rate_per_gram: number;
+  average_rate_per_gram: number;
+  rate_change_amount: number;
+  rate_change_percent: number;
+  sample_count: number;
+  daily_10am_count: number;
+  historical_reference_count: number;
 }
 
 // In-memory best-effort per-isolate rate limiter (configure Cloudflare WAF/Rate Limiting rules in production)
 const ipHits = new Map<string, { count: number; resetAt: number }>();
 const RATE_LIMIT_WINDOW_MS = 60_000;
-const RATE_LIMIT_MAX_PER_MIN = 30;
-const TROY_OUNCE_GRAMS = 31.1034768;
-
-function getIstDateParts(now: Date): { dateIst: string; yearMonthIst: string } {
-  // Asia/Kolkata is fixed UTC+05:30 (no DST)
-  const istMs = now.getTime() + 5.5 * 60 * 60 * 1000;
-  const ist = new Date(istMs);
-  const y = ist.getUTCFullYear();
-  const m = String(ist.getUTCMonth() + 1).padStart(2, "0");
-  const d = String(ist.getUTCDate()).padStart(2, "0");
-  return { dateIst: `${y}-${m}-${d}`, yearMonthIst: `${y}-${m}` };
-}
+const RATE_LIMIT_MAX_PER_MIN = 60;
 
 function isRateLimited(ip: string): boolean {
   const now = Date.now();
@@ -46,180 +67,497 @@ function isRateLimited(ip: string): boolean {
   return entry.count > RATE_LIMIT_MAX_PER_MIN;
 }
 
-function jsonResponse(body: unknown, status = 200): Response {
+function jsonResponse(body: unknown, status = 200, privateNoStore = false): Response {
   return new Response(JSON.stringify(body), {
     status,
     headers: {
       "content-type": "application/json; charset=utf-8",
-      "cache-control": status === 200 ? "public, max-age=300" : "no-store",
+      "cache-control": !privateNoStore && status === 200 ? "public, max-age=300" : "no-store",
       "x-content-type-options": "nosniff"
     }
   });
 }
 
-async function consumeQuotaSlot(db: D1Database, yearMonthIst: string, limit: number): Promise<boolean> {
-  const row = await db
-    .prepare("SELECT requests_made FROM api_quota_usage WHERE year_month_ist = ?")
-    .bind(yearMonthIst)
-    .first<{ requests_made: number }>();
-
-  const current = row?.requests_made ?? 0;
-  if (current >= limit) {
-    return false;
+function constantTimeEqual(a: string, b: string): boolean {
+  const encoder = new TextEncoder();
+  const bytesA = encoder.encode(a);
+  const bytesB = encoder.encode(b);
+  const len = Math.max(bytesA.length, bytesB.length);
+  let diff = bytesA.length ^ bytesB.length;
+  for (let i = 0; i < len; i += 1) {
+    diff |= (bytesA[i] ?? 0) ^ (bytesB[i] ?? 0);
   }
-  await db
-    .prepare(
-      `INSERT INTO api_quota_usage (year_month_ist, requests_made, last_request_ms)
-       VALUES (?, 1, ?)
-       ON CONFLICT(year_month_ist) DO UPDATE SET
-         requests_made = requests_made + 1,
-         last_request_ms = excluded.last_request_ms`
-    )
-    .bind(yearMonthIst, Date.now())
-    .run();
-  return true;
+  return diff === 0;
 }
 
-function validateFinitePositive(v: unknown): number | null {
-  return typeof v === "number" && Number.isFinite(v) && v > 0 ? v : null;
+function authorizeAdminRequest(request: Request, env: Env): Response | null {
+  const expected = env.HISTORY_BACKFILL_TOKEN?.trim();
+  if (!expected) {
+    return jsonResponse(
+      { error: "admin_token_not_configured", message: "Configure HISTORY_BACKFILL_TOKEN Worker secret first." },
+      503,
+      true
+    );
+  }
+  const authHeader = request.headers.get("authorization") || "";
+  const match = /^Bearer\s+(.+)$/i.exec(authHeader.trim());
+  if (!match || !constantTimeEqual(match[1].trim(), expected)) {
+    return jsonResponse({ error: "unauthorized" }, 401, true);
+  }
+  return null;
 }
 
-async function fetchAndStoreDailySnapshot(
-  env: Env,
-  metalType: "GOLD" | "SILVER",
-  symbol: "XAU" | "XAG",
-  dateIst: string,
-  yearMonthIst: string
-): Promise<void> {
-  // Never overwrite an already-captured daily snapshot (no intraday updates)
-  const existing = await env.RATES_DB
-    .prepare("SELECT id FROM daily_metal_rates WHERE metal_type = ? AND snapshot_date_ist = ?")
-    .bind(metalType, dateIst)
-    .first<{ id: number }>();
-  if (existing) {
-    return;
+function normalizeMetalFilter(raw: string | null): "ALL" | "GOLD" | "SILVER" | null {
+  if (!raw || raw.trim() === "" || raw.trim().toUpperCase() === "ALL") return "ALL";
+  const upper = raw.trim().toUpperCase();
+  if (upper === "GOLD" || upper === "XAU") return "GOLD";
+  if (upper === "SILVER" || upper === "XAG") return "SILVER";
+  return null;
+}
+
+function primaryGramRate(row: CombinedRateRecord): number | null {
+  return row.metal_type === "GOLD"
+    ? (row.price_gram_24k ?? row.price_gram_999)
+    : (row.price_gram_999 ?? row.price_gram_24k);
+}
+
+export async function queryMergedRates(
+  db: D1Database,
+  fromDate: string,
+  toDate: string,
+  metalFilter: "ALL" | "GOLD" | "SILVER"
+): Promise<CombinedRateRecord[]> {
+  const metalClause = metalFilter === "ALL" ? "" : "AND metal_type = ?";
+  const dailySql = `SELECT * FROM daily_metal_rates WHERE snapshot_date_ist >= ? AND snapshot_date_ist <= ? ${metalClause} ORDER BY snapshot_date_ist ASC, metal_type ASC`;
+  const histSql = `SELECT * FROM historical_daily_rates WHERE rate_date >= ? AND rate_date <= ? ${metalClause} ORDER BY rate_date ASC, metal_type ASC`;
+
+  const bindArgs = metalFilter === "ALL" ? [fromDate, toDate] : [fromDate, toDate, metalFilter];
+
+  const dailyRes = await db.prepare(dailySql).bind(...bindArgs).all<Record<string, unknown>>();
+  const histRes = await db.prepare(histSql).bind(...bindArgs).all<Record<string, unknown>>();
+
+  const merged = new Map<string, CombinedRateRecord>();
+
+  for (const h of histRes.results ?? []) {
+    const metalType = String(h.metal_type) as "GOLD" | "SILVER";
+    const rateDate = String(h.rate_date);
+    const key = `${metalType}:${rateDate}`;
+    merged.set(key, {
+      metal_type: metalType,
+      snapshot_date_ist: rateDate,
+      rate_date: rateDate,
+      provider_timestamp_ms: Number(h.provider_timestamp_ms ?? 0),
+      captured_timestamp_ms: Number(h.captured_timestamp_ms ?? 0),
+      currency: "INR",
+      price_gram_24k: h.price_gram_24k != null ? Number(h.price_gram_24k) : null,
+      price_gram_22k: h.price_gram_22k != null ? Number(h.price_gram_22k) : null,
+      price_gram_20k: h.price_gram_20k != null ? Number(h.price_gram_20k) : null,
+      price_gram_18k: h.price_gram_18k != null ? Number(h.price_gram_18k) : null,
+      price_gram_14k: h.price_gram_14k != null ? Number(h.price_gram_14k) : null,
+      price_gram_999: h.price_gram_999 != null ? Number(h.price_gram_999) : null,
+      provider_name: String(h.source || "goldapi_history_range"),
+      response_status: String(h.response_status || "OK"),
+      snapshot_version: Number(h.snapshot_version ?? 1),
+      data_type: "HISTORICAL_DAILY_REFERENCE",
+      source: String(h.source || "goldapi_history_range"),
+      unit_basis: String(h.unit_basis || "INR_PER_GRAM_FROM_TROY_OZ")
+    });
   }
 
-  const limit = Math.min(Math.max(parseInt(env.MONTHLY_REQUEST_LIMIT || "120", 10), 2), 140);
-  const slotOk = await consumeQuotaSlot(env.RATES_DB, yearMonthIst, limit);
-  if (!slotOk) {
-    return;
+  // Daily 10:00 AM IST snapshot strictly wins over historical reference on the same date
+  for (const d of dailyRes.results ?? []) {
+    const metalType = String(d.metal_type) as "GOLD" | "SILVER";
+    const rateDate = String(d.snapshot_date_ist);
+    const key = `${metalType}:${rateDate}`;
+    merged.set(key, {
+      metal_type: metalType,
+      snapshot_date_ist: rateDate,
+      rate_date: rateDate,
+      provider_timestamp_ms: Number(d.provider_timestamp_ms ?? 0),
+      captured_timestamp_ms: Number(d.captured_timestamp_ms ?? 0),
+      currency: "INR",
+      price_gram_24k: d.price_gram_24k != null ? Number(d.price_gram_24k) : null,
+      price_gram_22k: d.price_gram_22k != null ? Number(d.price_gram_22k) : null,
+      price_gram_20k: d.price_gram_20k != null ? Number(d.price_gram_20k) : null,
+      price_gram_18k: d.price_gram_18k != null ? Number(d.price_gram_18k) : null,
+      price_gram_14k: d.price_gram_14k != null ? Number(d.price_gram_14k) : null,
+      price_gram_999: d.price_gram_999 != null ? Number(d.price_gram_999) : null,
+      provider_name: String(d.provider_name || "goldapi.io"),
+      response_status: String(d.response_status || "OK"),
+      snapshot_version: Number(d.snapshot_version ?? 1),
+      data_type: "DAILY_10AM_IST_SNAPSHOT",
+      source: "goldapi_live_10am_ist",
+      unit_basis: "INR_PER_GRAM_PROVIDER"
+    });
   }
 
-  // Fixed upstream URL only (never derived from user input)
-  const url = `https://www.goldapi.io/api/${symbol}/INR`;
-  const resp = await fetch(url, {
-    method: "GET",
-    headers: {
-      "x-access-token": env.GOLDAPI_API_KEY,
-      "accept": "application/json"
-    }
+  return Array.from(merged.values()).sort((a, b) => {
+    const cmp = a.rate_date.localeCompare(b.rate_date);
+    return cmp !== 0 ? cmp : a.metal_type.localeCompare(b.metal_type);
   });
-  if (!resp.ok) {
-    return;
+}
+
+function buildMonthlyAggregates(records: CombinedRateRecord[]): MonthlyAggregateRecord[] {
+  const groups = new Map<string, CombinedRateRecord[]>();
+  for (const row of records) {
+    const yearMonth = row.rate_date.slice(0, 7);
+    const key = `${row.metal_type}:${yearMonth}`;
+    const list = groups.get(key) ?? [];
+    list.push(row);
+    groups.set(key, list);
   }
 
-  const data = (await resp.json()) as GoldApiResponse;
-  if (data.currency !== "INR" || data.metal !== symbol) {
-    return;
+  const out: MonthlyAggregateRecord[] = [];
+  for (const [, rows] of groups) {
+    rows.sort((a, b) => a.rate_date.localeCompare(b.rate_date));
+    const validPairs = rows
+      .map((r) => ({ row: r, rate: primaryGramRate(r) }))
+      .filter((x): x is { row: CombinedRateRecord; rate: number } => x.rate != null && x.rate > 0);
+    if (validPairs.length === 0) continue;
+
+    const first = validPairs[0];
+    const last = validPairs[validPairs.length - 1];
+    let min = first.rate;
+    let max = first.rate;
+    let sum = 0;
+    let dailyCount = 0;
+    let histCount = 0;
+    for (const pair of validPairs) {
+      if (pair.rate < min) min = pair.rate;
+      if (pair.rate > max) max = pair.rate;
+      sum += pair.rate;
+      if (pair.row.data_type === "DAILY_10AM_IST_SNAPSHOT") dailyCount += 1;
+      else histCount += 1;
+    }
+
+    const changeAmt = Number((last.rate - first.rate).toFixed(4));
+    const changePct = first.rate > 0 ? Number((((last.rate - first.rate) / first.rate) * 100).toFixed(4)) : 0;
+
+    out.push({
+      metal_type: first.row.metal_type,
+      year_month: first.row.rate_date.slice(0, 7),
+      opening_date: first.row.rate_date,
+      closing_date: last.row.rate_date,
+      opening_rate_per_gram: first.rate,
+      closing_rate_per_gram: last.rate,
+      min_rate_per_gram: min,
+      max_rate_per_gram: max,
+      average_rate_per_gram: Number((sum / validPairs.length).toFixed(4)),
+      rate_change_amount: changeAmt,
+      rate_change_percent: changePct,
+      sample_count: validPairs.length,
+      daily_10am_count: dailyCount,
+      historical_reference_count: histCount
+    });
   }
 
-  const spotOz = validateFinitePositive(data.price);
-  const g24 = validateFinitePositive(data.price_gram_24k) ?? (spotOz ? spotOz / TROY_OUNCE_GRAMS : null);
-  if (!g24) {
-    return;
+  return out.sort((a, b) => {
+    const cmp = a.year_month.localeCompare(b.year_month);
+    return cmp !== 0 ? cmp : a.metal_type.localeCompare(b.metal_type);
+  });
+}
+
+export async function runScheduledTasks(
+  env: Env,
+  now: Date = new Date(),
+  fetchImpl: FetchLike = fetch
+): Promise<{
+  dailyGold: { ok: boolean; status: string };
+  dailySilver: { ok: boolean; status: string };
+  backfillStatus: string;
+}> {
+  if (!env.GOLDAPI_API_KEY) {
+    return {
+      dailyGold: { ok: false, status: "NO_API_KEY" },
+      dailySilver: { ok: false, status: "NO_API_KEY" },
+      backfillStatus: "NO_API_KEY"
+    };
   }
 
-  const providerTsMs =
-    typeof data.timestamp === "number" && Number.isFinite(data.timestamp) && data.timestamp > 0
-      ? Math.round(data.timestamp * 1000)
-      : Date.now();
+  const { dateIst, yearMonthIst } = getIstDateParts(now);
 
-  if (metalType === "GOLD") {
-    const g22 = validateFinitePositive(data.price_gram_22k) ?? (g24 * 22) / 24;
-    const g20 = validateFinitePositive(data.price_gram_20k) ?? (g24 * 20) / 24;
-    const g18 = validateFinitePositive(data.price_gram_18k) ?? (g24 * 18) / 24;
-    const g14 = validateFinitePositive(data.price_gram_14k) ?? (g24 * 14) / 24;
+  // PRIORITY 1: Always execute today's 10:00 AM IST Gold & Silver snapshots first.
+  const [dailyGold, dailySilver] = await Promise.all([
+    fetchDailySnapshotWithNormalization(env, "GOLD", "XAU", dateIst, yearMonthIst, fetchImpl, now.getTime()),
+    fetchDailySnapshotWithNormalization(env, "SILVER", "XAG", dateIst, yearMonthIst, fetchImpl, now.getTime())
+  ]);
 
-    await env.RATES_DB
-      .prepare(
-        `INSERT OR IGNORE INTO daily_metal_rates (
-           metal_type, snapshot_date_ist, provider_timestamp_ms, captured_timestamp_ms,
-           currency, price_gram_24k, price_gram_22k, price_gram_20k, price_gram_18k, price_gram_14k,
-           price_gram_999, provider_name, response_status, snapshot_version
-         ) VALUES ('GOLD', ?, ?, ?, 'INR', ?, ?, ?, ?, ?, ?, ?, 'OK', 1)`
-      )
-      .bind(dateIst, providerTsMs, Date.now(), g24, g22, g20, g18, g14, g24, env.PROVIDER_NAME || "goldapi.io")
-      .run();
-  } else {
-    await env.RATES_DB
-      .prepare(
-        `INSERT OR IGNORE INTO daily_metal_rates (
-           metal_type, snapshot_date_ist, provider_timestamp_ms, captured_timestamp_ms,
-           currency, price_gram_24k, price_gram_22k, price_gram_20k, price_gram_18k, price_gram_14k,
-           price_gram_999, provider_name, response_status, snapshot_version
-         ) VALUES ('SILVER', ?, ?, ?, 'INR', NULL, NULL, NULL, NULL, NULL, ?, ?, 'OK', 1)`
-      )
-      .bind(dateIst, providerTsMs, Date.now(), g24, env.PROVIDER_NAME || "goldapi.io")
-      .run();
+  // PRIORITY 2: Run at most 1 bounded historical backfill chunk pair if preflight is verified and quota allows.
+  let backfillStatus = "SKIPPED_NOT_VERIFIED";
+  const progress = await getProgressRows(env.RATES_DB, DEFAULT_BACKFILL_ID);
+  const verified =
+    progress.GOLD?.preflight_verified === 1 &&
+    progress.SILVER?.preflight_verified === 1 &&
+    progress.GOLD.status !== "PAUSED_ERROR" &&
+    progress.SILVER.status !== "PAUSED_ERROR";
+
+  if (verified) {
+    const yesterdayIst = getYesterdayIstDate(now);
+    const pending =
+      progress.GOLD!.next_unprocessed_date <= yesterdayIst ||
+      progress.SILVER!.next_unprocessed_date <= yesterdayIst;
+    if (pending) {
+      const stepRes = await runBackfillStep(
+        env,
+        {
+          backfillId: DEFAULT_BACKFILL_ID,
+          maxChunkPairs: 1,
+          endDate: yesterdayIst,
+          now
+        },
+        fetchImpl
+      );
+      backfillStatus = stepRes.status;
+    } else {
+      backfillStatus = "COMPLETED";
+    }
   }
+
+  return { dailyGold, dailySilver, backfillStatus };
+}
+
+export async function handleRequest(
+  request: Request,
+  env: Env,
+  now: Date = new Date(),
+  fetchImpl: FetchLike = fetch
+): Promise<Response> {
+  const url = new URL(request.url);
+  const { dateIst: todayIst } = getIstDateParts(now);
+
+  if (url.pathname.startsWith("/admin/")) {
+    const authErr = authorizeAdminRequest(request, env);
+    if (authErr) return authErr;
+
+    if (url.pathname === "/admin/backfill/preflight") {
+      if (request.method !== "POST") {
+        return jsonResponse({ error: "method_not_allowed" }, 405, true);
+      }
+      const body = (await request.json().catch(() => ({}))) as {
+        startDate?: string;
+        endDate?: string;
+        backfillId?: string;
+      };
+      const report = await runPreflightCheck(
+        env,
+        {
+          startDate: body.startDate,
+          endDate: body.endDate,
+          backfillId: body.backfillId,
+          now
+        },
+        fetchImpl
+      );
+      return jsonResponse(report, report.ok ? 200 : 400, true);
+    }
+
+    if (url.pathname === "/admin/backfill/step") {
+      if (request.method !== "POST") {
+        return jsonResponse({ error: "method_not_allowed" }, 405, true);
+      }
+      const body = (await request.json().catch(() => ({}))) as {
+        backfillId?: string;
+        maxChunkPairs?: number;
+        endDate?: string;
+        forceResume?: boolean;
+      };
+      const result = await runBackfillStep(
+        env,
+        {
+          backfillId: body.backfillId,
+          maxChunkPairs: body.maxChunkPairs,
+          endDate: body.endDate,
+          forceResume: body.forceResume,
+          now
+        },
+        fetchImpl
+      );
+      return jsonResponse(result, 200, true);
+    }
+
+    if (url.pathname === "/admin/backfill/status") {
+      if (request.method !== "GET") {
+        return jsonResponse({ error: "method_not_allowed" }, 405, true);
+      }
+      const backfillId = url.searchParams.get("backfillId") || DEFAULT_BACKFILL_ID;
+      const progress = await getProgressRows(env.RATES_DB, backfillId);
+      const quotaPlan = await computeQuotaPlan(env.RATES_DB, env, now);
+
+      const histCoverage = await env.RATES_DB
+        .prepare(
+          `SELECT metal_type, MIN(rate_date) AS min_date, MAX(rate_date) AS max_date, COUNT(*) AS row_count
+           FROM historical_daily_rates
+           GROUP BY metal_type`
+        )
+        .all();
+      const dailyCoverage = await env.RATES_DB
+        .prepare(
+          `SELECT metal_type, MIN(snapshot_date_ist) AS min_date, MAX(snapshot_date_ist) AS max_date, COUNT(*) AS row_count
+           FROM daily_metal_rates
+           GROUP BY metal_type`
+        )
+        .all();
+
+      const includeStats = url.searchParams.get("includeProviderStats") === "true";
+      const providerStats = includeStats ? await fetchGoldApiUsage(env, fetchImpl) : null;
+
+      return jsonResponse(
+        {
+          todayDateIst: todayIst,
+          backfillId,
+          quotaPlan,
+          progress,
+          historicalCoverage: histCoverage.results ?? [],
+          daily10AmCoverage: dailyCoverage.results ?? [],
+          providerStats
+        },
+        200,
+        true
+      );
+    }
+
+    return jsonResponse({ error: "not_found" }, 404, true);
+  }
+
+  if (request.method !== "GET") {
+    return jsonResponse({ error: "method_not_allowed" }, 405);
+  }
+
+  const ip = request.headers.get("cf-connecting-ip") || "unknown";
+  if (isRateLimited(ip)) {
+    return jsonResponse({ error: "rate_limited" }, 429);
+  }
+
+  if (url.pathname === "/rates/latest") {
+    const gold = await env.RATES_DB
+      .prepare("SELECT * FROM daily_metal_rates WHERE metal_type = 'GOLD' ORDER BY snapshot_date_ist DESC LIMIT 1")
+      .first<Record<string, unknown>>();
+    const silver = await env.RATES_DB
+      .prepare("SELECT * FROM daily_metal_rates WHERE metal_type = 'SILVER' ORDER BY snapshot_date_ist DESC LIMIT 1")
+      .first<Record<string, unknown>>();
+
+    return jsonResponse({
+      todayDateIst: todayIst,
+      gold: gold
+        ? {
+            ...gold,
+            rate_date: gold.snapshot_date_ist,
+            data_type: "DAILY_10AM_IST_SNAPSHOT",
+            source: "goldapi_live_10am_ist",
+            unit_basis: "INR_PER_GRAM_PROVIDER",
+            isStale: gold.snapshot_date_ist !== todayIst
+          }
+        : null,
+      silver: silver
+        ? {
+            ...silver,
+            rate_date: silver.snapshot_date_ist,
+            data_type: "DAILY_10AM_IST_SNAPSHOT",
+            source: "goldapi_live_10am_ist",
+            unit_basis: "INR_PER_GRAM_PROVIDER",
+            isStale: silver.snapshot_date_ist !== todayIst
+          }
+        : null
+    });
+  }
+
+  if (url.pathname === "/rates/history") {
+    const metalFilter = normalizeMetalFilter(url.searchParams.get("metal"));
+    if (!metalFilter) {
+      return jsonResponse({ error: "invalid_metal_filter", message: "Use GOLD, SILVER, XAU, XAG, or ALL." }, 400);
+    }
+
+    const aggregationRaw = (url.searchParams.get("aggregation") || "daily").trim().toLowerCase();
+    if (aggregationRaw !== "daily" && aggregationRaw !== "monthly") {
+      return jsonResponse({ error: "invalid_aggregation", message: "Use daily or monthly." }, 400);
+    }
+
+    const fromParam = url.searchParams.get("from")?.trim() || null;
+    const toParam = url.searchParams.get("to")?.trim() || null;
+    const daysParamRaw = url.searchParams.get("days");
+
+    if (fromParam && !isValidIsoDate(fromParam)) {
+      return jsonResponse({ error: "invalid_from_date" }, 400);
+    }
+    if (toParam && !isValidIsoDate(toParam)) {
+      return jsonResponse({ error: "invalid_to_date" }, 400);
+    }
+
+    const defaultTo = toParam ?? todayIst;
+    let defaultFrom: string;
+    if (fromParam) {
+      defaultFrom = fromParam;
+    } else {
+      const daysParam = parseInt(daysParamRaw || "90", 10);
+      const clampedDays = Number.isFinite(daysParam) ? Math.min(Math.max(daysParam, 1), 3650) : 90;
+      defaultFrom = addDaysIso(defaultTo, -(clampedDays - 1));
+    }
+
+    if (defaultFrom > defaultTo) {
+      return jsonResponse({ error: "invalid_date_range", message: "'from' must be <= 'to'." }, 400);
+    }
+
+    const pageParam = parseInt(url.searchParams.get("page") || "1", 10);
+    const page = Number.isFinite(pageParam) && pageParam >= 1 ? pageParam : 1;
+    const maxLimit = aggregationRaw === "monthly" ? 500 : 2000;
+    const defaultLimit = aggregationRaw === "monthly" ? 240 : 1000;
+    const limitParam = parseInt(url.searchParams.get("limit") || String(defaultLimit), 10);
+    const limit = Number.isFinite(limitParam) ? Math.min(Math.max(limitParam, 1), maxLimit) : defaultLimit;
+
+    const mergedDaily = await queryMergedRates(env.RATES_DB, defaultFrom, defaultTo, metalFilter);
+
+    if (aggregationRaw === "monthly") {
+      const monthlyAll = buildMonthlyAggregates(mergedDaily);
+      const totalItems = monthlyAll.length;
+      const totalPages = Math.max(1, Math.ceil(totalItems / limit));
+      const offset = (page - 1) * limit;
+      const pagedMonthly = monthlyAll.slice(offset, offset + limit);
+
+      return jsonResponse({
+        todayDateIst: todayIst,
+        from: defaultFrom,
+        to: defaultTo,
+        metal: metalFilter,
+        aggregation: "monthly",
+        page,
+        limit,
+        totalItems,
+        totalPages,
+        hasMore: offset + pagedMonthly.length < totalItems,
+        monthlySummaries: pagedMonthly,
+        snapshots: []
+      });
+    }
+
+    const totalItems = mergedDaily.length;
+    const totalPages = Math.max(1, Math.ceil(totalItems / limit));
+    const offset = (page - 1) * limit;
+    const pagedDaily = mergedDaily.slice(offset, offset + limit);
+
+    return jsonResponse({
+      todayDateIst: todayIst,
+      from: defaultFrom,
+      to: defaultTo,
+      metal: metalFilter,
+      aggregation: "daily",
+      page,
+      limit,
+      totalItems,
+      totalPages,
+      hasMore: offset + pagedDaily.length < totalItems,
+      snapshots: pagedDaily
+    });
+  }
+
+  return jsonResponse({ error: "not_found" }, 404);
 }
 
 export default {
   async scheduled(_event: ScheduledEvent, env: Env, ctx: ExecutionContext): Promise<void> {
-    if (!env.GOLDAPI_API_KEY) {
-      return;
-    }
-    const { dateIst, yearMonthIst } = getIstDateParts(new Date());
-    ctx.waitUntil(
-      Promise.all([
-        fetchAndStoreDailySnapshot(env, "GOLD", "XAU", dateIst, yearMonthIst),
-        fetchAndStoreDailySnapshot(env, "SILVER", "XAG", dateIst, yearMonthIst)
-      ])
-    );
+    ctx.waitUntil(runScheduledTasks(env, new Date(), fetch));
   },
 
   async fetch(request: Request, env: Env): Promise<Response> {
-    if (request.method !== "GET") {
-      return jsonResponse({ error: "method_not_allowed" }, 405);
-    }
-    const ip = request.headers.get("cf-connecting-ip") || "unknown";
-    if (isRateLimited(ip)) {
-      return jsonResponse({ error: "rate_limited" }, 429);
-    }
-
-    const url = new URL(request.url);
-    const { dateIst: todayIst } = getIstDateParts(new Date());
-
-    if (url.pathname === "/rates/latest") {
-      const gold = await env.RATES_DB
-        .prepare("SELECT * FROM daily_metal_rates WHERE metal_type = 'GOLD' ORDER BY snapshot_date_ist DESC LIMIT 1")
-        .first<Record<string, unknown>>();
-      const silver = await env.RATES_DB
-        .prepare("SELECT * FROM daily_metal_rates WHERE metal_type = 'SILVER' ORDER BY snapshot_date_ist DESC LIMIT 1")
-        .first<Record<string, unknown>>();
-
-      return jsonResponse({
-        todayDateIst: todayIst,
-        gold: gold ? { ...gold, isStale: gold.snapshot_date_ist !== todayIst } : null,
-        silver: silver ? { ...silver, isStale: silver.snapshot_date_ist !== todayIst } : null
-      });
-    }
-
-    if (url.pathname === "/rates/history") {
-      const daysParam = parseInt(url.searchParams.get("days") || "90", 10);
-      const days = Number.isFinite(daysParam) ? Math.min(Math.max(daysParam, 1), 365) : 90;
-      const rows = await env.RATES_DB
-        .prepare(
-          `SELECT * FROM daily_metal_rates
-           WHERE snapshot_date_ist >= date('now', '+' || '330 minutes', '-' || ? || ' days')
-           ORDER BY snapshot_date_ist ASC, metal_type ASC`
-        )
-        .bind(String(days))
-        .all();
-      return jsonResponse({ todayDateIst: todayIst, snapshots: rows.results ?? [] });
-    }
-
-    return jsonResponse({ error: "not_found" }, 404);
+    return handleRequest(request, env, new Date(), fetch);
   }
 };
