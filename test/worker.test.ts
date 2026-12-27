@@ -5,10 +5,13 @@ import {
   addDaysIso,
   buildHistoricalChunks,
   diffInclusiveDays,
-  getIstDateParts
+  getIstDateParts,
+  getLatest90DayRange,
+  validateHistoryRange
 } from "../src/dateChunks.ts";
 import {
   divideDecimal,
+  extractHistoryResult,
   normalizeHistoricalRangeItem,
   normalizePricePayload,
   scaleRatioDecimal,
@@ -16,6 +19,8 @@ import {
 } from "../src/rateNormalization.ts";
 import {
   computeQuotaPlan,
+  ensureLatest90DayHistory,
+  lookupOrFetchRateOnDate,
   runBackfillStep,
   runPreflightCheck,
   type WorkerEnv
@@ -103,6 +108,36 @@ class MockD1Database {
           );
           return { results: rows as T[] };
         }
+        if (normalizedSql.startsWith("SELECT * FROM daily_metal_rates WHERE metal_type = ? AND snapshot_date_ist = ? LIMIT 1")) {
+          const [mt, dt] = [String(b[0]), String(b[1])];
+          const found = db.dailyRates.find((r) => r.metal_type === mt && r.snapshot_date_ist === dt);
+          return { results: (found ? [{ ...found }] : []) as T[] };
+        }
+        if (normalizedSql.startsWith("SELECT * FROM historical_daily_rates WHERE metal_type = ? AND currency = 'INR' AND rate_date = ?")) {
+          const [mt, dt] = [String(b[0]), String(b[1])];
+          const matches = db.historicalRates
+            .filter((r) => r.metal_type === mt && r.currency === "INR" && r.rate_date === dt)
+            .sort((a, b2) => {
+              const pa = a.source === "goldapi_single_date" ? 0 : 1;
+              const pb = b2.source === "goldapi_single_date" ? 0 : 1;
+              return pa - pb;
+            });
+          return { results: (matches[0] ? [{ ...matches[0] }] : []) as T[] };
+        }
+        if (normalizedSql.startsWith("SELECT * FROM daily_metal_rates WHERE metal_type = ? AND snapshot_date_ist < ?")) {
+          const [mt, dt] = [String(b[0]), String(b[1])];
+          const sorted = db.dailyRates
+            .filter((r) => r.metal_type === mt && String(r.snapshot_date_ist) < dt)
+            .sort((a, b2) => String(b2.snapshot_date_ist).localeCompare(String(a.snapshot_date_ist)));
+          return { results: sorted.slice(0, 1) as T[] };
+        }
+        if (normalizedSql.startsWith("SELECT * FROM historical_daily_rates WHERE metal_type = ? AND currency = 'INR' AND rate_date < ?")) {
+          const [mt, dt] = [String(b[0]), String(b[1])];
+          const sorted = db.historicalRates
+            .filter((r) => r.metal_type === mt && r.currency === "INR" && String(r.rate_date) < dt)
+            .sort((a, b2) => String(b2.rate_date).localeCompare(String(a.rate_date)));
+          return { results: sorted.slice(0, 1) as T[] };
+        }
         if (normalizedSql.includes("FROM historical_daily_rates GROUP BY metal_type")) {
           return { results: aggregateCoverage(db.historicalRates, "rate_date") as T[] };
         }
@@ -113,6 +148,17 @@ class MockD1Database {
       },
       async run(): Promise<{ meta: { changes: number } }> {
         const b = this.bound;
+        if (normalizedSql.includes("DO UPDATE SET requests_made = MAX(requests_made, excluded.requests_made)")) {
+          const [ym, count, lastMs] = [String(b[0]), Number(b[1]), Number(b[2])];
+          const existing = db.quotaRows.find((r) => r.year_month_ist === ym);
+          if (!existing) {
+            db.quotaRows.push({ year_month_ist: ym, requests_made: count, last_request_ms: lastMs });
+          } else {
+            existing.requests_made = Math.max(existing.requests_made, count);
+            existing.last_request_ms = lastMs;
+          }
+          return { meta: { changes: 1 } };
+        }
         if (normalizedSql.startsWith("INSERT INTO api_quota_usage")) {
           const [ym, lastMs, limit] = [String(b[0]), Number(b[1]), Number(b[2])];
           const existing = db.quotaRows.find((r) => r.year_month_ist === ym);
@@ -540,14 +586,29 @@ test("scheduled cron prioritizes daily 10 AM IST snapshots and /rates/history pr
         melt_price_per_gram: { "24k": 7800, "22k": 7150 }
       });
     }
+    if (url.includes("/price/XAG/INR")) {
+      return jsonResp({
+        metal: "XAG",
+        currency: "INR",
+        price_per_unit: { gram: 98.5 }
+      });
+    }
+    if (url.includes("/history/XAU/INR")) {
+      return jsonResp({
+        metal: "XAU",
+        currency: "INR",
+        prices: [{ date: "2026-12-25", price: 239496.77136 }]
+      });
+    }
     return jsonResp({
       metal: "XAG",
       currency: "INR",
-      price_per_unit: { gram: 98.5 }
+      prices: [{ date: "2026-12-25", price: 3000 }]
     });
   });
   assert.equal(sched.dailyGold.status, "STORED");
   assert.equal(sched.dailySilver.status, "STORED");
+  assert.equal(sched.latest90DayStatus, "COMPLETED");
 
   // Query /rates/history for GOLD -> Dec 25 comes from HISTORICAL_DAILY_REFERENCE, Dec 26 wins as DAILY_10AM_IST_SNAPSHOT (7800)
   const histResp = await handleRequest(
@@ -598,4 +659,212 @@ test("scheduled cron prioritizes daily 10 AM IST snapshots and /rates/history pr
     dec26
   );
   assert.equal(unconfiguredResp.status, 503);
+});
+
+test("INR-only GoldAPI enforcement parses prices array, rejects USD/missing currency, and caps V1 history at 90 inclusive days", async () => {
+  const validRange = validateHistoryRange("2026-09-28", "2026-12-26", 90);
+  assert.equal(validRange.ok, true);
+  assert.equal(validRange.inclusiveDays, 90);
+
+  const overLimitRange = validateHistoryRange("2026-09-27", "2026-12-26", 90);
+  assert.equal(overLimitRange.ok, false);
+  assert.equal(overLimitRange.inclusiveDays, 91);
+
+  const pricesPayload = {
+    metal: "XAU",
+    currency: "INR",
+    prices: [
+      { date: "2026-12-24", price: 248827.8144 },
+      { date: "2026-12-25", price: 249138.849168 }
+    ]
+  };
+  const extracted = extractHistoryResult(pricesPayload, "XAU");
+  assert.equal(extracted.currencyRejected, false);
+  assert.equal(extracted.items.length, 2);
+  const normalized = normalizeHistoricalRangeItem("GOLD", "XAU", extracted.items[0]);
+  assert.ok(normalized);
+  assert.equal(normalized.currency, "INR");
+  assert.equal(normalized.priceGram24k, 8000);
+
+  // USD historical prices envelope must be rejected
+  const usdPrices = extractHistoryResult(
+    { metal: "XAU", currency: "USD", prices: [{ date: "2026-12-24", price: 2650 }] },
+    "XAU"
+  );
+  assert.equal(usdPrices.currencyRejected, true);
+  assert.equal(usdPrices.items.length, 0);
+
+  // Missing currency must also be rejected (never assume INR without INR currency field)
+  assert.equal(
+    normalizePricePayload(
+      "GOLD",
+      "XAU",
+      { metal: "XAU", price: 248827.8144 },
+      "2026-12-26",
+      { dataType: "DAILY_10AM_IST_SNAPSHOT", source: "goldapi_live_10am_ist" }
+    ),
+    null
+  );
+
+  // Scheduled task fetches latest 90 days (never 2020+) and skips on repeat run once cached
+  const db = new MockD1Database();
+  const env = makeEnv(db);
+  const dec27 = new Date("2026-12-27T04:30:00Z"); // 10:00 AM IST -> yesterday = 2026-12-26
+  const requestedUrls: string[] = [];
+  const res1 = await ensureLatest90DayHistory(
+    env,
+    { now: dec27, retryBaseDelayMs: 0 },
+    async (input) => {
+      const url = String(input);
+      requestedUrls.push(url);
+      if (url.endsWith("/api/stat")) return jsonResp({ requests_month: 2 });
+      if (url.includes("/api/history/XAU/INR")) {
+        return jsonResp({
+          metal: "XAU",
+          currency: "INR",
+          prices: [{ date: "2026-12-25", price: 248827.8144 }]
+        });
+      }
+      if (url.includes("/api/history/XAG/INR")) {
+        return jsonResp({
+          metal: "XAG",
+          currency: "INR",
+          prices: [{ date: "2026-12-25", price: 3110.34768 }]
+        });
+      }
+      return jsonResp({}, 404);
+    }
+  );
+  assert.equal(res1.status, "COMPLETED");
+  assert.equal(res1.inclusiveDays, 90);
+  const rangeWindow = getLatest90DayRange(dec27);
+  assert.equal(rangeWindow.inclusiveDays, 90);
+  assert.ok(requestedUrls.some((u) => u === `https://www.goldapi.io/api/history/XAU/INR?from=${rangeWindow.from}&to=${rangeWindow.to}`));
+  assert.ok(requestedUrls.some((u) => u === `https://www.goldapi.io/api/history/XAG/INR?from=${rangeWindow.from}&to=${rangeWindow.to}`));
+  assert.equal(requestedUrls.some((u) => u.includes("2020-01-01")), false);
+
+  // Repeat call hits cache with 0 GoldAPI requests
+  const res2 = await ensureLatest90DayHistory(env, { now: dec27, retryBaseDelayMs: 0 }, async () => {
+    throw new Error("Should not call GoldAPI when latest 90-day range is already cached");
+  });
+  assert.equal(res2.status, "ALREADY_CACHED");
+  assert.equal(res2.requestsUsed, 0);
+});
+
+test("single-date purchase lookup uses ?melt_price=true for Gold INR, reuses D1 cache across members, handles unavailable date fallback, and respects quota reserve", async () => {
+  const db = new MockD1Database();
+  const env = makeEnv(db);
+  const dec27 = new Date("2026-12-27T06:00:00Z");
+
+  // Seed a prior cached date so fallback can suggest previous available market date
+  await db
+    .prepare(
+      `INSERT INTO historical_daily_rates (
+         metal_type, currency, rate_date, data_type, source, unit_basis,
+         troy_oz_divisor, raw_troy_oz_price, provider_timestamp_ms, captured_timestamp_ms,
+         price_gram_24k, price_gram_22k, price_gram_20k, price_gram_18k, price_gram_14k,
+         price_gram_999, response_status, snapshot_version
+       ) VALUES (?, 'INR', ?, 'HISTORICAL_DAILY_REFERENCE', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OK', 1)`
+    )
+    .bind("GOLD", "2023-05-09", "goldapi_single_date", "INR_PER_GRAM_PROVIDER", 31.1034768, 190000, 1000, 1000, 6100, 5591.67, 5083.33, 4575, 3558.33, 6100)
+    .run();
+
+  const apiCalls: string[] = [];
+  // 1) Fetch Gold on 2024-02-14 -> uses ?melt_price=true and caches in D1
+  const resp1 = await handleRequest(
+    new Request("https://worker.example/rates/on-date?metal=GOLD&date=2024-02-14"),
+    env,
+    dec27,
+    async (input) => {
+      const url = String(input);
+      apiCalls.push(url);
+      if (url.endsWith("/api/stat")) return jsonResp({ requests_month: 4 });
+      if (url === "https://www.goldapi.io/api/price/XAU/INR/2024-02-14?melt_price=true") {
+        return jsonResp({
+          metal: "XAU",
+          currency: "INR",
+          melt_price_per_gram: { "24k": 6400, "22k": 5866.67, "18k": 4800 }
+        });
+      }
+      return jsonResp({}, 404);
+    }
+  );
+  assert.equal(resp1.status, 200);
+  const body1 = (await resp1.json()) as { ok: boolean; status: string; goldApiCalled: boolean; snapshot: { price_gram_22k: number } };
+  assert.equal(body1.ok, true);
+  assert.equal(body1.status, "FETCHED_AND_CACHED");
+  assert.equal(body1.goldApiCalled, true);
+  assert.equal(body1.snapshot.price_gram_22k, 5866.67);
+  assert.ok(apiCalls.includes("https://www.goldapi.io/api/price/XAU/INR/2024-02-14?melt_price=true"));
+
+  // 2) Second ornament / different family member on same 2024-02-14 -> 0 GoldAPI calls!
+  const respCached = await handleRequest(
+    new Request("https://worker.example/rates/on-date?metal=GOLD&date=2024-02-14"),
+    env,
+    dec27,
+    async () => {
+      throw new Error("Cache reuse failed: must not hit GoldAPI twice for same date");
+    }
+  );
+  assert.equal(respCached.status, 200);
+  const bodyCached = (await respCached.json()) as { ok: boolean; cacheHit: boolean; goldApiCalled: boolean; status: string };
+  assert.equal(bodyCached.ok, true);
+  assert.equal(bodyCached.cacheHit, true);
+  assert.equal(bodyCached.goldApiCalled, false);
+  assert.equal(bodyCached.status, "CACHED_HISTORICAL");
+
+  // 3) Silver single-date uses /api/price/XAG/INR/{date} (no melt_price=true) and rejects USD
+  const silverUsd = await lookupOrFetchRateOnDate(
+    env,
+    "SILVER",
+    "2024-02-15",
+    { now: dec27, retryBaseDelayMs: 0 },
+    async (input) => {
+      const url = String(input);
+      if (url.endsWith("/api/stat")) return jsonResp({ requests_month: 5 });
+      assert.equal(url, "https://www.goldapi.io/api/price/XAG/INR/2024-02-15");
+      return jsonResp({ metal: "XAG", currency: "USD", price: 23.1 });
+    }
+  );
+  assert.equal(silverUsd.ok, false);
+  assert.equal(silverUsd.status, "CURRENCY_REJECTED");
+
+  // 4) Missing market date returns UNAVAILABLE_WITH_PREVIOUS (never fabricates)
+  const missingDate = await handleRequest(
+    new Request("https://worker.example/rates/on-date?metal=GOLD&date=2023-05-11"),
+    env,
+    dec27,
+    async (input) => {
+      const url = String(input);
+      if (url.endsWith("/api/stat")) return jsonResp({ requests_month: 6 });
+      return jsonResp({ error: "not_found" }, 404);
+    }
+  );
+  assert.equal(missingDate.status, 404);
+  const missingBody = (await missingDate.json()) as {
+    ok: boolean;
+    status: string;
+    previousAvailableSnapshot: { rate_date: string; price_gram_24k: number } | null;
+  };
+  assert.equal(missingBody.ok, false);
+  assert.equal(missingBody.status, "UNAVAILABLE_WITH_PREVIOUS");
+  assert.equal(missingBody.previousAvailableSnapshot?.rate_date, "2023-05-09");
+  assert.equal(missingBody.previousAvailableSnapshot?.price_gram_24k, 6100);
+
+  // 5) /api/stat reconciliation reveals tight remaining quota -> pauses optional purchase-date lookup cleanly
+  const jan2 = new Date("2027-01-02T06:00:00Z"); // 29 future days * 2 + 2 today + 2 buffer = 62 reserve -> limit 120 - 62 = 58 headroom
+  const pausedLookup = await lookupOrFetchRateOnDate(
+    env,
+    "GOLD",
+    "2024-03-10",
+    { now: jan2, retryBaseDelayMs: 0 },
+    async (input) => {
+      const url = String(input);
+      if (url.endsWith("/api/stat")) return jsonResp({ requests_month: 65 }); // synced high usage leaves 0 headroom
+      throw new Error("Should not call single-date GoldAPI when /api/stat reserve threshold blocks optional call");
+    }
+  );
+  assert.equal(pausedLookup.ok, false);
+  assert.equal(pausedLookup.status, "QUOTA_PAUSED");
+  assert.equal(pausedLookup.previousAvailableSnapshot?.rate_date, "2024-02-14");
 });
