@@ -8,6 +8,7 @@ import {
   lookupOrFetchRateOnDate,
   runBackfillStep,
   runPreflightCheck,
+  sanitizeSecretText,
   type FetchLike,
   type WorkerEnv
 } from "./backfill.ts";
@@ -259,26 +260,37 @@ function buildMonthlyAggregates(records: CombinedRateRecord[]): MonthlyAggregate
   });
 }
 
+export interface ScheduledTaskRunResult {
+  executionDate: string;
+  taskName: string;
+  dailyGold: { ok: boolean; status: string; errorMessage?: string };
+  dailySilver: { ok: boolean; status: string; errorMessage?: string };
+  latest90DayStatus: string;
+  backfillStatus: string;
+  recordsProcessed: number;
+  errorDetails: string[];
+}
+
 export async function runScheduledTasks(
   env: Env,
   now: Date = new Date(),
   fetchImpl: FetchLike = fetch
-): Promise<{
-  dailyGold: { ok: boolean; status: string };
-  dailySilver: { ok: boolean; status: string };
-  latest90DayStatus: string;
-  backfillStatus: string;
-}> {
+): Promise<ScheduledTaskRunResult> {
+  const { dateIst, yearMonthIst } = getIstDateParts(now);
+  const taskName = "daily_metal_rates_and_90d_catchup";
+
   if (!env.GOLDAPI_API_KEY) {
     return {
-      dailyGold: { ok: false, status: "NO_API_KEY" },
-      dailySilver: { ok: false, status: "NO_API_KEY" },
+      executionDate: dateIst,
+      taskName,
+      dailyGold: { ok: false, status: "NO_API_KEY", errorMessage: "GOLDAPI_API_KEY secret is not configured." },
+      dailySilver: { ok: false, status: "NO_API_KEY", errorMessage: "GOLDAPI_API_KEY secret is not configured." },
       latest90DayStatus: "NO_API_KEY",
-      backfillStatus: "NO_API_KEY"
+      backfillStatus: "NO_API_KEY",
+      recordsProcessed: 0,
+      errorDetails: ["GOLDAPI_API_KEY secret is not configured."]
     };
   }
-
-  const { dateIst, yearMonthIst } = getIstDateParts(now);
 
   // PRIORITY 1: Daily 10:00 AM IST Gold snapshot (XAU/INR?melt_price=true)
   const dailyGold = await fetchDailySnapshotWithNormalization(
@@ -310,12 +322,116 @@ export async function runScheduledTasks(
     fetchImpl
   );
 
+  const secrets = [env.GOLDAPI_API_KEY, env.HISTORY_BACKFILL_TOKEN];
+  const errorDetails: string[] = [];
+  if (!dailyGold.ok) {
+    errorDetails.push(
+      sanitizeSecretText(
+        `dailyGold(${dailyGold.status}): ${dailyGold.errorMessage ?? "failed"}`,
+        secrets
+      )
+    );
+  }
+  if (!dailySilver.ok) {
+    errorDetails.push(
+      sanitizeSecretText(
+        `dailySilver(${dailySilver.status}): ${dailySilver.errorMessage ?? "failed"}`,
+        secrets
+      )
+    );
+  }
+  if (latest90Res.status === "ERROR" || latest90Res.status === "PARTIAL") {
+    errorDetails.push(
+      sanitizeSecretText(
+        `history90Day(${latest90Res.status}): ${latest90Res.message}`,
+        secrets
+      )
+    );
+  }
+
+  const recordsProcessed =
+    (dailyGold.status === "STORED" ? 1 : 0) +
+    (dailySilver.status === "STORED" ? 1 : 0) +
+    latest90Res.rowsUpserted;
+
   return {
+    executionDate: dateIst,
+    taskName,
     dailyGold,
     dailySilver,
     latest90DayStatus: latest90Res.status,
-    backfillStatus: latest90Res.status
+    backfillStatus: latest90Res.status,
+    recordsProcessed,
+    errorDetails
   };
+}
+
+export interface ScheduledLogger {
+  log: (message?: unknown, ...optionalParams: unknown[]) => void;
+  error: (message?: unknown, ...optionalParams: unknown[]) => void;
+}
+
+export async function executeScheduledTrigger(
+  env: Env,
+  options: {
+    cron?: string;
+    now?: Date;
+  } = {},
+  fetchImpl: FetchLike = fetch,
+  logger: ScheduledLogger = console
+): Promise<ScheduledTaskRunResult> {
+  const now = options.now ?? new Date();
+  const { dateIst } = getIstDateParts(now);
+  const taskName = "daily_metal_rates_and_90d_catchup";
+  const secrets = [env.GOLDAPI_API_KEY, env.HISTORY_BACKFILL_TOKEN];
+
+  try {
+    const result = await runScheduledTasks(env, now, fetchImpl);
+    const hasFailure =
+      !result.dailyGold.ok ||
+      !result.dailySilver.ok ||
+      result.latest90DayStatus === "ERROR" ||
+      result.latest90DayStatus === "PARTIAL" ||
+      result.latest90DayStatus === "NO_API_KEY";
+
+    const logEntry = {
+      event: "scheduled_execution",
+      executionDate: result.executionDate,
+      taskName: result.taskName,
+      cron: options.cron ?? "30 4 * * *",
+      ok: !hasFailure,
+      goldStatus: result.dailyGold.status,
+      silverStatus: result.dailySilver.status,
+      history90DayStatus: result.latest90DayStatus,
+      recordsProcessed: result.recordsProcessed,
+      errorDetails: result.errorDetails.length > 0 ? result.errorDetails : null
+    };
+
+    if (hasFailure) {
+      logger.error(JSON.stringify(logEntry));
+    } else {
+      logger.log(JSON.stringify(logEntry));
+    }
+    return result;
+  } catch (err) {
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    const safeMsg = sanitizeSecretText(rawMsg, secrets);
+    logger.error(
+      JSON.stringify({
+        event: "scheduled_execution",
+        executionDate: dateIst,
+        taskName,
+        cron: options.cron ?? "30 4 * * *",
+        ok: false,
+        goldStatus: "FAILED",
+        silverStatus: "FAILED",
+        history90DayStatus: "FAILED",
+        recordsProcessed: 0,
+        errorDetails: [safeMsg]
+      })
+    );
+    throw err;
+  }
 }
 
 export async function handleRequest(
@@ -598,8 +714,8 @@ export async function handleRequest(
 }
 
 export default {
-  async scheduled(_event: ScheduledEvent, env: Env, ctx: ExecutionContext): Promise<void> {
-    ctx.waitUntil(runScheduledTasks(env, new Date(), fetch));
+  async scheduled(event: ScheduledEvent, env: Env, ctx: ExecutionContext): Promise<void> {
+    ctx.waitUntil(executeScheduledTrigger(env, { cron: event.cron, now: new Date() }, fetch));
   },
 
   async fetch(request: Request, env: Env): Promise<Response> {

@@ -204,6 +204,20 @@ function sleepMs(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+export function sanitizeSecretText(
+  text: string,
+  secrets: Array<string | undefined> = []
+): string {
+  let cleaned = text;
+  for (const secret of secrets) {
+    const trimmed = secret?.trim();
+    if (trimmed && trimmed.length >= 4) {
+      cleaned = cleaned.split(trimmed).join("[REDACTED]");
+    }
+  }
+  return cleaned;
+}
+
 export async function callGoldApiJson(
   url: string,
   apiKey: string,
@@ -478,7 +492,7 @@ export async function fetchDailySnapshotWithNormalization(
   yearMonthIst: string,
   fetchImpl: FetchLike = fetch,
   nowMs = Date.now()
-): Promise<{ ok: boolean; status: string }> {
+): Promise<{ ok: boolean; status: string; errorMessage?: string }> {
   const existing = await env.RATES_DB
     .prepare("SELECT id FROM daily_metal_rates WHERE metal_type = ? AND snapshot_date_ist = ?")
     .bind(metalType, dateIst)
@@ -490,7 +504,7 @@ export async function fetchDailySnapshotWithNormalization(
   const limit = getMonthlyLimit(env);
   const slotOk = await consumeQuotaSlot(env.RATES_DB, yearMonthIst, limit, nowMs);
   if (!slotOk) {
-    return { ok: false, status: "QUOTA_EXCEEDED" };
+    return { ok: false, status: "QUOTA_EXCEEDED", errorMessage: `Monthly request limit (${limit}) reached.` };
   }
 
   const url =
@@ -503,12 +517,20 @@ export async function fetchDailySnapshotWithNormalization(
     retryBaseDelayMs: 200
   });
   if (!call.ok || !call.payload || typeof call.payload !== "object") {
-    return { ok: false, status: call.category };
+    return {
+      ok: false,
+      status: call.category,
+      errorMessage: sanitizeSecretText(call.message, [env.GOLDAPI_API_KEY, env.HISTORY_BACKFILL_TOKEN])
+    };
   }
 
   const rawCurrency = (call.payload as GoldApiPayload).currency;
   if (!rawCurrency || String(rawCurrency).trim().toUpperCase() !== "INR") {
-    return { ok: false, status: "CURRENCY_REJECTED" };
+    return {
+      ok: false,
+      status: "CURRENCY_REJECTED",
+      errorMessage: `Rejected non-INR currency (${String(rawCurrency ?? "missing")}).`
+    };
   }
 
   const normalized = normalizePricePayload(
@@ -523,7 +545,11 @@ export async function fetchDailySnapshotWithNormalization(
     }
   );
   if (!normalized) {
-    return { ok: false, status: "INVALID_PAYLOAD" };
+    return {
+      ok: false,
+      status: "INVALID_PAYLOAD",
+      errorMessage: `GoldAPI ${symbol}/INR payload missing valid positive price.`
+    };
   }
 
   await upsertDailySnapshot(env.RATES_DB, normalized, env.PROVIDER_NAME || "goldapi.io");
@@ -622,7 +648,7 @@ export async function ensureLatest90DayHistory(
       row &&
       row.status === "COMPLETED" &&
       row.last_successful_date &&
-      row.last_successful_date >= addDaysIso(range.to, -1)
+      row.last_successful_date >= range.to
     ) {
       continue;
     }
@@ -730,12 +756,56 @@ export async function ensureLatest90DayHistory(
     if (extracted.currencyRejected) {
       hadFailure = true;
       hadCurrencyRejection = true;
+      await saveProgressRow(env.RATES_DB, {
+        backfill_id: LATEST_90D_HISTORY_ID,
+        metal_type: target.metalType,
+        requested_start_date: range.from,
+        requested_end_date: range.to,
+        next_unprocessed_date: target.fromDate,
+        last_successful_date: progress[target.metalType]?.last_successful_date ?? null,
+        completed_chunk_count: progress[target.metalType]?.completed_chunk_count ?? 0,
+        failed_chunk_count: (progress[target.metalType]?.failed_chunk_count ?? 0) + 1,
+        consecutive_failures: (progress[target.metalType]?.consecutive_failures ?? 0) + 1,
+        status: "PAUSED_ERROR",
+        last_error_category: "CURRENCY_REJECTED",
+        last_error_message: `Rejected non-INR historical rate payload (${String(extracted.detectedCurrency ?? "unknown")}).`,
+        preflight_verified: 1,
+        preflight_summary_json: "",
+        updated_timestamp_ms: now.getTime()
+      });
       continue;
     }
 
     const normalized = extracted.items
       .map((item) => normalizeHistoricalRangeItem(target.metalType, target.symbol, item, now.getTime()))
       .filter((r): r is NormalizedRateRow => r !== null);
+
+    if (normalized.length === 0) {
+      hadFailure = true;
+      const errCategory = extracted.items.length > 0 ? "INVALID_OR_NON_INR_ITEMS" : "EMPTY_HISTORY_RESPONSE";
+      const errMsg =
+        extracted.items.length > 0
+          ? `Provider returned ${extracted.items.length} item(s) but 0 passed INR/price validation for ${target.fromDate}..${range.to}.`
+          : `Provider returned 0 historical snapshots for ${target.fromDate}..${range.to}; keeping range retryable.`;
+      await saveProgressRow(env.RATES_DB, {
+        backfill_id: LATEST_90D_HISTORY_ID,
+        metal_type: target.metalType,
+        requested_start_date: range.from,
+        requested_end_date: range.to,
+        next_unprocessed_date: target.fromDate,
+        last_successful_date: progress[target.metalType]?.last_successful_date ?? null,
+        completed_chunk_count: progress[target.metalType]?.completed_chunk_count ?? 0,
+        failed_chunk_count: (progress[target.metalType]?.failed_chunk_count ?? 0) + 1,
+        consecutive_failures: (progress[target.metalType]?.consecutive_failures ?? 0) + 1,
+        status: "IN_PROGRESS",
+        last_error_category: errCategory,
+        last_error_message: errMsg.slice(0, 300),
+        preflight_verified: 1,
+        preflight_summary_json: "",
+        updated_timestamp_ms: now.getTime()
+      });
+      continue;
+    }
 
     rowsUpserted += await upsertHistoricalRows(env.RATES_DB, normalized);
     await saveProgressRow(env.RATES_DB, {
