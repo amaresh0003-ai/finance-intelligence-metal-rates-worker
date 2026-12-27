@@ -1,4 +1,4 @@
-name = "finance-intel-metal-rates"
+name = "finance-intelligence-metal-rates-worker"
 main = "src/index.ts"
 compatibility_date = "2026-01-01"
 
@@ -7,15 +7,18 @@ compatibility_date = "2026-01-01"
 crons = ["30 4 * * *"]
 
 [vars]
-# Non-secret monthly API quota safety ceiling (GoldAPI free tier advertises 150 req/month)
+# Non-secret monthly API quota safety ceiling (GoldAPI free tier advertises 150 req/month).
+# Preserves headroom for daily 10:00 AM IST Gold & Silver snapshots plus bounded historical backfill chunks.
 MONTHLY_REQUEST_LIMIT = "120"
 PROVIDER_NAME = "goldapi.io"
+HISTORICAL_START_DATE = "2020-01-01"
 
-# Existing D1 database binding (apply schema with --remote --file=schema.sql):
+# Existing D1 database binding (apply additive schema with --remote --file=schema.sql):
 [[d1_databases]]
 binding = "RATES_DB"
 database_name = "finance-intelligence-metal-rates"
 database_id = "578a3703-2c80-4d9c-ad71-bbc65cd3165a"
 
-# Store the provider API key ONLY in Cloudflare Worker Secrets (never in wrangler.toml or APK):
+# Store sensitive credentials ONLY in Cloudflare Worker Secrets (never in wrangler.toml, Android, or GitHub):
 #   wrangler secret put GOLDAPI_API_KEY
+#   wrangler secret put HISTORY_BACKFILL_TOKEN
