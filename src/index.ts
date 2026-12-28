@@ -17,6 +17,18 @@ import {
   enrichRateRecordWithDomesticPricing,
   parseAndValidateDomesticGoldPricingConfig
 } from "./domesticGoldPricing.ts";
+import {
+  IBJA_SILVER_PRICING_BASIS,
+  IBJA_SILVER_UNAVAILABLE_MESSAGE,
+  IBJA_SILVER_UNAVAILABLE_STATUS,
+  computeDailyPriceMovement,
+  findPreviousSameSessionIbjaSnapshot,
+  normalizeIbjaSilverRecord,
+  selectPreferredIbjaSession,
+  type DailyPriceMovement,
+  type IbjaSilverDomesticSnapshot,
+  type IbjaSilverRawRecord
+} from "./domesticSilverPricing.ts";
 
 export type Env = WorkerEnv;
 
@@ -579,6 +591,66 @@ export async function handleRequest(
           pricingConfig,
           { mode: "latest" }
         );
+
+        const prevGold = await env.RATES_DB
+          .prepare(
+            "SELECT * FROM daily_metal_rates WHERE metal_type = 'GOLD' AND snapshot_date_ist < ? ORDER BY snapshot_date_ist DESC LIMIT 1"
+          )
+          .bind(String(gold.snapshot_date_ist))
+          .first<Record<string, unknown>>();
+
+        let prevGoldEnriched: Record<string, unknown> | null = null;
+        if (prevGold) {
+          prevGoldEnriched = enrichRateRecordWithDomesticPricing(
+            {
+              ...prevGold,
+              rate_date: prevGold.snapshot_date_ist,
+              data_type: "DAILY_10AM_IST_SNAPSHOT",
+              source: "goldapi_live_10am_ist",
+              unit_basis: "INR_PER_GRAM_PROVIDER",
+              isStale: false
+            },
+            pricingConfig,
+            { mode: "historical" }
+          );
+        }
+
+        const goldDomCur = (enrichedGold.india_domestic_reference as Record<string, unknown> | undefined) ?? null;
+        const goldMovement: DailyPriceMovement | null = computeDailyPriceMovement(
+          {
+            metal_type: "GOLD",
+            purity: "24K",
+            rate_date: String(enrichedGold.rate_date ?? gold.snapshot_date_ist),
+            session: "DAILY_10AM_IST",
+            pricing_basis: String(enrichedGold.pricing_basis ?? ""),
+            rate_per_gram:
+              goldDomCur?.price_gram_24k != null
+                ? Number(goldDomCur.price_gram_24k)
+                : enrichedGold.price_gram_24k != null
+                  ? Number(enrichedGold.price_gram_24k)
+                  : null,
+            is_stale: gold.snapshot_date_ist !== todayIst
+          },
+          prevGoldEnriched
+            ? {
+                metal_type: "GOLD",
+                purity: "24K",
+                rate_date: String(prevGoldEnriched.rate_date ?? prevGold?.snapshot_date_ist ?? ""),
+                session: "DAILY_10AM_IST",
+                pricing_basis: String(prevGoldEnriched.pricing_basis ?? ""),
+                rate_per_gram:
+                  prevGoldEnriched.price_gram_24k != null ? Number(prevGoldEnriched.price_gram_24k) : null,
+                is_stale: false
+              }
+            : null
+        );
+
+        enrichedGold = {
+          ...enrichedGold,
+          session: "DAILY_10AM_IST",
+          previous_domestic_reference: goldMovement ? prevGoldEnriched : null,
+          daily_change: goldMovement
+        };
       } catch (err) {
         return jsonResponse(
           {
@@ -591,19 +663,99 @@ export async function handleRequest(
       }
     }
 
-    const enrichedSilver = silver
-      ? enrichRateRecordWithDomesticPricing(
+    // Safely query optional additive IBJA Silver 999 table (tolerates remote D1 before schema migration).
+    const ibjaRecords: IbjaSilverDomesticSnapshot[] = [];
+    try {
+      const ibjaRes = await env.RATES_DB
+        .prepare("SELECT * FROM ibja_silver_daily_rates ORDER BY business_date DESC LIMIT 30")
+        .all<Record<string, unknown>>();
+      for (const row of ibjaRes.results ?? []) {
+        const normalized = normalizeIbjaSilverRecord({
+          business_date: String(row.business_date ?? ""),
+          session: String(row.session ?? "") as "AM" | "PM",
+          rate_per_kg_inr: Number(row.rate_per_kg_inr),
+          currency: String(row.currency ?? "") as "INR",
+          rate_per_gram_999: row.rate_per_gram_999 != null ? Number(row.rate_per_gram_999) : null,
+          source: row.source != null ? String(row.source) : undefined,
+          pricing_basis: row.pricing_basis != null ? String(row.pricing_basis) : undefined,
+          captured_timestamp_ms: row.captured_timestamp_ms != null ? Number(row.captured_timestamp_ms) : 0
+        } satisfies IbjaSilverRawRecord);
+        if (normalized) {
+          ibjaRecords.push(normalized);
+        }
+      }
+    } catch {
+      // Table not yet migrated on remote D1; treat as unavailable without breaking existing GoldAPI response.
+    }
+
+    const ibjaPreferred = selectPreferredIbjaSession(ibjaRecords);
+    const ibjaPrevSameSession = ibjaPreferred
+      ? findPreviousSameSessionIbjaSnapshot(ibjaRecords, ibjaPreferred)
+      : null;
+    const ibjaMovement: DailyPriceMovement | null = ibjaPreferred
+      ? computeDailyPriceMovement(
           {
-            ...silver,
-            rate_date: silver.snapshot_date_ist,
-            data_type: "DAILY_10AM_IST_SNAPSHOT",
-            source: "goldapi_live_10am_ist",
-            unit_basis: "INR_PER_GRAM_PROVIDER",
-            isStale: silver.snapshot_date_ist !== todayIst
+            metal_type: "SILVER",
+            purity: "999",
+            rate_date: ibjaPreferred.business_date,
+            session: ibjaPreferred.session,
+            pricing_basis: IBJA_SILVER_PRICING_BASIS,
+            rate_per_gram: ibjaPreferred.rate_per_gram_999,
+            is_stale: ibjaPreferred.business_date !== todayIst
           },
-          pricingConfig,
-          { mode: "latest" }
+          ibjaPrevSameSession
+            ? {
+                metal_type: "SILVER",
+                purity: "999",
+                rate_date: ibjaPrevSameSession.business_date,
+                session: ibjaPrevSameSession.session,
+                pricing_basis: ibjaPrevSameSession.pricing_basis,
+                rate_per_gram: ibjaPrevSameSession.rate_per_gram_999,
+                is_stale: false
+              }
+            : null
         )
+      : null;
+
+    const ibjaSummary = ibjaPreferred
+      ? {
+          status: "AVAILABLE",
+          message: null,
+          session: ibjaPreferred.session,
+          current: ibjaPreferred,
+          previous: ibjaPrevSameSession,
+          daily_change: ibjaMovement
+        }
+      : {
+          status: IBJA_SILVER_UNAVAILABLE_STATUS,
+          message: IBJA_SILVER_UNAVAILABLE_MESSAGE,
+          session: null,
+          current: null,
+          previous: null,
+          daily_change: null
+        };
+
+    const enrichedSilver = silver
+      ? {
+          ...enrichRateRecordWithDomesticPricing(
+            {
+              ...silver,
+              rate_date: silver.snapshot_date_ist,
+              data_type: "DAILY_10AM_IST_SNAPSHOT",
+              source: "goldapi_live_10am_ist",
+              unit_basis: "INR_PER_GRAM_PROVIDER",
+              isStale: silver.snapshot_date_ist !== todayIst
+            },
+            pricingConfig,
+            { mode: "latest" }
+          ),
+          ibja_status: ibjaSummary.status,
+          ibja_message: ibjaSummary.message,
+          session: ibjaSummary.session,
+          ibja_domestic_reference: ibjaSummary.current,
+          previous_domestic_reference: ibjaSummary.previous,
+          daily_change: ibjaSummary.daily_change
+        }
       : null;
 
     return jsonResponse({
@@ -611,7 +763,8 @@ export async function handleRequest(
       goldPricingConfigVersion: pricingConfig.version,
       goldPricingEffectiveDate: pricingConfig.effectiveDate,
       gold: enrichedGold,
-      silver: enrichedSilver
+      silver: enrichedSilver,
+      ibjaSilver: ibjaSummary
     });
   }
 
