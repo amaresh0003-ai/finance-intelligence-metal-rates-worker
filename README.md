@@ -20,6 +20,24 @@
   - `GET /rates/history?days=90` (or `?from=YYYY-MM-DD&to=YYYY-MM-DD&metal=GOLD|SILVER|ALL&aggregation=daily|monthly`)
   - `GET /rates/on-date?metal=GOLD|SILVER&date=YYYY-MM-DD`
 
+## India Domestic Gold Reference Rate Configuration
+Raw GoldAPI international INR-per-gram spot prices are preserved untouched in D1. For `GOLD` API responses, the Worker calculates the domestic reference rate at serialization time from non-secret `[vars]` in `wrangler.toml`:
+
+- `GOLD_BCD_RATE_PERCENT = "10"` (Basic Customs Duty, 10%)
+- `GOLD_AIDC_RATE_PERCENT = "5"` (AIDC, 5%)
+- `GOLD_DOMESTIC_MARKET_ADJUSTMENT_PERCENT = "1.23"` (separate market-calibration adjustment, not a government tax)
+- `GOLD_PRICING_CONFIG_VERSION = "in-gold-2026-12-28-v1"`
+- `GOLD_PRICING_EFFECTIVE_DATE = "2026-12-28"`
+
+Formula (additive customs duty base per Indian customs law):
+```
+multiplier = (1 + BCD/100 + AIDC/100) * (1 + DOMESTIC_MARKET_ADJUSTMENT/100)
+           = 1.15 * 1.0123 = 1.164145
+```
+`SILVER` responses are never adjusted. Pre-effective-date historical records keep raw international spot at the top level and separately attach `india_domestic_reference` marked `MODELLED_HISTORICAL_DOMESTIC_REFERENCE`.
+
+To update parameters later without rebuilding Android, edit those `[vars]` in `wrangler.toml` (bump `GOLD_PRICING_CONFIG_VERSION` and `GOLD_PRICING_EFFECTIVE_DATE`) and run `npx wrangler deploy`.
+
 ## Deployment Steps (run on your machine)
 ```bash
 cd app/cloudflare/metal-rates-worker
@@ -42,3 +60,4 @@ Uses Node.js 22+ built-in TypeScript stripping and test runner (no extra npm pac
 ```bash
 node --experimental-strip-types --test app/cloudflare/metal-rates-worker/test/worker.test.ts
 ```
+

@@ -13,6 +13,15 @@ MONTHLY_REQUEST_LIMIT = "120"
 PROVIDER_NAME = "goldapi.io"
 HISTORICAL_START_DATE = "2020-01-01"
 
+# Non-secret India Domestic Gold Reference Rate configuration (applies to GOLD responses only; SILVER unchanged).
+# Multiplier = (1 + BCD/100 + AIDC/100) * (1 + DOMESTIC_MARKET_ADJUSTMENT/100) = 1.15 * 1.0123 = 1.164145
+# Note: DOMESTIC_MARKET_ADJUSTMENT is a market-calibration adjustment, NOT a government tax.
+GOLD_BCD_RATE_PERCENT = "10"
+GOLD_AIDC_RATE_PERCENT = "5"
+GOLD_DOMESTIC_MARKET_ADJUSTMENT_PERCENT = "1.23"
+GOLD_PRICING_CONFIG_VERSION = "in-gold-2026-12-28-v1"
+GOLD_PRICING_EFFECTIVE_DATE = "2026-12-28"
+
 # Existing D1 database binding (apply additive schema with --remote --file=schema.sql):
 [[d1_databases]]
 binding = "RATES_DB"
