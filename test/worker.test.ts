@@ -26,6 +26,12 @@ import {
   type WorkerEnv
 } from "../src/backfill.ts";
 import { executeScheduledTrigger, handleRequest, runScheduledTasks } from "../src/index.ts";
+import {
+  applyDomesticGoldMultiplier,
+  enrichRateRecordWithDomesticPricing,
+  parseAndValidateDomesticGoldPricingConfig,
+  roundCurrency2dp
+} from "../src/domesticGoldPricing.ts";
 
 /**
  * Lightweight in-memory D1 simulator covering all SQL statements used by schema.sql, backfill.ts, and index.ts.
@@ -298,6 +304,11 @@ function makeEnv(db: MockD1Database, overrides: Partial<WorkerEnv> = {}): Worker
     MONTHLY_REQUEST_LIMIT: "120",
     PROVIDER_NAME: "goldapi.io",
     HISTORICAL_START_DATE: "2020-01-01",
+    GOLD_BCD_RATE_PERCENT: "10",
+    GOLD_AIDC_RATE_PERCENT: "5",
+    GOLD_DOMESTIC_MARKET_ADJUSTMENT_PERCENT: "1.23",
+    GOLD_PRICING_CONFIG_VERSION: "in-gold-2026-12-28-v1",
+    GOLD_PRICING_EFFECTIVE_DATE: "2026-12-28",
     ...overrides
   };
 }
@@ -1024,3 +1035,218 @@ test("ensureLatest90DayHistory runs next-day incremental catch-up without off-by
   assert.equal(day3Retry.status, "COMPLETED");
   assert.equal(day3Retry.rowsUpserted, 2);
 });
+
+test("India domestic gold pricing calculates 24K/22K/18K accurately with additive customs duty base (1.164145), never double-applies, and leaves silver unchanged", async () => {
+  const db = new MockD1Database();
+  const env = makeEnv(db);
+  const cfgRes = parseAndValidateDomesticGoldPricingConfig(env);
+  assert.equal(cfgRes.ok, true);
+  if (!cfgRes.ok) return;
+  const cfg = cfgRes.config;
+
+  // Exact multiplier: (1 + 0.10 + 0.05) * (1 + 0.0123) = 1.15 * 1.0123 = 1.164145
+  assert.equal(cfg.combinedMultiplierDecimal, "1.164145");
+  assert.equal(cfg.combinedMultiplier, 1.164145);
+
+  // 24K example from specification: 10819.5332 * 1.164145 = 12595.505477174
+  const d24 = applyDomesticGoldMultiplier(10819.5332, cfg.combinedMultiplierDecimal, 4);
+  assert.equal(d24, 12595.5055);
+  assert.equal(roundCurrency2dp(d24), 12595.51);
+
+  // 22K & 18K derived from validated INR-per-gram international spot
+  const spot22 = Number(((10819.5332 * 22) / 24).toFixed(4)); // 9917.9054
+  const spot18 = Number(((10819.5332 * 18) / 24).toFixed(4)); // 8114.6499
+  const rawGoldRow = {
+    metal_type: "GOLD",
+    snapshot_date_ist: "2026-12-28",
+    rate_date: "2026-12-28",
+    provider_timestamp_ms: 1798432200000,
+    captured_timestamp_ms: 1798432200000,
+    currency: "INR",
+    price_gram_24k: 10819.5332,
+    price_gram_22k: spot22,
+    price_gram_20k: Number(((10819.5332 * 20) / 24).toFixed(4)),
+    price_gram_18k: spot18,
+    price_gram_14k: Number(((10819.5332 * 14) / 24).toFixed(4)),
+    price_gram_999: 10819.5332,
+    unit_basis: "INR_PER_GRAM_PROVIDER"
+  };
+
+  const once = enrichRateRecordWithDomesticPricing(rawGoldRow, cfg, { mode: "latest" });
+  assert.equal(once.domestic_adjustment_applied, true);
+  assert.equal(once.pricing_basis, "ACTUAL_CONFIGURED_DOMESTIC_REFERENCE");
+  assert.equal(once.is_modelled_historical, false);
+  assert.equal(once.price_gram_24k, 12595.5055);
+  assert.equal(once.price_gram_22k, applyDomesticGoldMultiplier(spot22, "1.164145", 4));
+  assert.equal(once.price_gram_18k, applyDomesticGoldMultiplier(spot18, "1.164145", 4));
+  assert.equal(once.captured_at_ist, "2026-12-28 10:00:00 IST");
+
+  const spot = once.international_spot as Record<string, unknown>;
+  const dom = once.india_domestic_reference as Record<string, unknown>;
+  assert.equal(spot.price_gram_24k, 10819.5332);
+  assert.equal(dom.display_price_gram_24k, 12595.51);
+  assert.equal(dom.display_price_gram_22k, roundCurrency2dp(once.price_gram_22k as number));
+  assert.equal(dom.display_price_gram_18k, roundCurrency2dp(once.price_gram_18k as number));
+
+  // Idempotency: applying enrichment twice MUST NOT re-multiply
+  const twice = enrichRateRecordWithDomesticPricing(once, cfg, { mode: "latest" });
+  assert.equal(twice.price_gram_24k, once.price_gram_24k);
+  assert.equal(twice.price_gram_22k, once.price_gram_22k);
+  assert.equal(twice.price_gram_18k, once.price_gram_18k);
+
+  // Unit & currency guards: reject raw troy-oz and USD before applying multiplier
+  assert.throws(() =>
+    enrichRateRecordWithDomesticPricing({ ...rawGoldRow, unit_basis: "INR_PER_TROY_OZ_RAW" }, cfg, { mode: "latest" })
+  );
+  assert.throws(() =>
+    enrichRateRecordWithDomesticPricing({ ...rawGoldRow, currency: "USD" }, cfg, { mode: "latest" })
+  );
+
+  // Silver pricing MUST remain completely untouched
+  const rawSilverRow = {
+    metal_type: "SILVER",
+    snapshot_date_ist: "2026-12-28",
+    rate_date: "2026-12-28",
+    captured_timestamp_ms: 1798432200000,
+    currency: "INR",
+    price_gram_24k: 102.5,
+    price_gram_999: 102.5,
+    unit_basis: "INR_PER_GRAM_PROVIDER"
+  };
+  const silverEnriched = enrichRateRecordWithDomesticPricing(rawSilverRow, cfg, { mode: "latest" });
+  assert.equal(silverEnriched.price_gram_999, 102.5);
+  assert.equal(silverEnriched.domestic_adjustment_applied, false);
+  assert.equal(silverEnriched.pricing_basis, "INTERNATIONAL_SPOT_INR_UNCHANGED");
+  assert.equal("india_domestic_reference" in silverEnriched, false);
+});
+
+test("Worker validates domestic gold pricing config, applies config updates dynamically, and preserves raw historical rates in D1", async () => {
+  const db = new MockD1Database();
+  const baseEnv = makeEnv(db);
+  const dec28 = new Date("2026-12-28T05:00:00Z");
+
+  // Seed raw D1 rows (one pre-effective-date, one on effective-date, plus silver)
+  await db
+    .prepare(
+      `INSERT OR IGNORE INTO daily_metal_rates (
+         metal_type, snapshot_date_ist, provider_timestamp_ms, captured_timestamp_ms,
+         currency, price_gram_24k, price_gram_22k, price_gram_20k, price_gram_18k, price_gram_14k,
+         price_gram_999, provider_name, response_status, snapshot_version
+       ) VALUES (?, ?, ?, ?, 'INR', ?, ?, ?, ?, ?, ?, ?, 'OK', 1)`
+    )
+    .bind("GOLD", "2026-12-28", 1798432200000, 1798432200000, 10819.5332, 9917.9054, 9016.2777, 8114.6499, 6311.3944, 10819.5332, "goldapi.io")
+    .run();
+  await db
+    .prepare(
+      `INSERT OR IGNORE INTO daily_metal_rates (
+         metal_type, snapshot_date_ist, provider_timestamp_ms, captured_timestamp_ms,
+         currency, price_gram_24k, price_gram_22k, price_gram_20k, price_gram_18k, price_gram_14k,
+         price_gram_999, provider_name, response_status, snapshot_version
+       ) VALUES (?, ?, ?, ?, 'INR', ?, ?, ?, ?, ?, ?, ?, 'OK', 1)`
+    )
+    .bind("SILVER", "2026-12-28", 1798432200000, 1798432200000, 101.25, null, null, null, null, 101.25, "goldapi.io")
+    .run();
+  await db
+    .prepare(
+      `INSERT INTO historical_daily_rates (
+         metal_type, currency, rate_date, data_type, source, unit_basis,
+         troy_oz_divisor, raw_troy_oz_price, provider_timestamp_ms, captured_timestamp_ms,
+         price_gram_24k, price_gram_22k, price_gram_20k, price_gram_18k, price_gram_14k,
+         price_gram_999, response_status, snapshot_version
+       ) VALUES (?, 'INR', ?, 'HISTORICAL_DAILY_REFERENCE', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OK', 1)`
+    )
+    .bind("GOLD", "2026-12-20", "goldapi_history_range", "INR_PER_GRAM_FROM_TROY_OZ", 31.1034768, 330000, 1000, 1000, 10609.7458, 9725.6003, 8841.4548, 7957.3094, 6189.0184, 10609.7458)
+    .run();
+
+  // 1) Missing or invalid pricing config fails closed with HTTP 500 JSON (no silent fallback)
+  const missingEnv = makeEnv(db, { GOLD_BCD_RATE_PERCENT: undefined });
+  const missingResp = await handleRequest(new Request("https://worker.example/rates/latest"), missingEnv, dec28);
+  assert.equal(missingResp.status, 500);
+  const missingBody = (await missingResp.json()) as { error: string };
+  assert.equal(missingBody.error, "MISSING_GOLD_PRICING_CONFIG");
+
+  const badEnv = makeEnv(db, { GOLD_DOMESTIC_MARKET_ADJUSTMENT_PERCENT: "-2.5" });
+  const badResp = await handleRequest(new Request("https://worker.example/rates/latest"), badEnv, dec28);
+  assert.equal(badResp.status, 500);
+  const badBody = (await badResp.json()) as { error: string };
+  assert.equal(badBody.error, "INVALID_GOLD_PRICING_CONFIG");
+
+  const nanEnv = makeEnv(db, { GOLD_AIDC_RATE_PERCENT: "NaN" });
+  assert.equal(parseAndValidateDomesticGoldPricingConfig(nanEnv).ok, false);
+
+  // 2) /rates/latest returns domestic gold reference + untouched silver + raw spot preserved
+  const latestResp = await handleRequest(new Request("https://worker.example/rates/latest"), baseEnv, dec28);
+  assert.equal(latestResp.status, 200);
+  const latestJson = (await latestResp.json()) as {
+    goldPricingConfigVersion: string;
+    gold: {
+      price_gram_24k: number;
+      domestic_adjustment_applied: boolean;
+      pricing_basis: string;
+      international_spot: { price_gram_24k: number };
+      india_domestic_reference: { display_price_gram_24k: number };
+      pricing_config: { combined_multiplier: number; bcd_rate_percent: number; aidc_rate_percent: number; domestic_market_adjustment_percent: number };
+    };
+    silver: { price_gram_999: number; domestic_adjustment_applied: boolean; pricing_basis: string };
+  };
+  assert.equal(latestJson.goldPricingConfigVersion, "in-gold-2026-12-28-v1");
+  assert.equal(latestJson.gold.price_gram_24k, 12595.5055);
+  assert.equal(latestJson.gold.international_spot.price_gram_24k, 10819.5332);
+  assert.equal(latestJson.gold.india_domestic_reference.display_price_gram_24k, 12595.51);
+  assert.equal(latestJson.gold.pricing_config.combined_multiplier, 1.164145);
+  assert.equal(latestJson.gold.domestic_adjustment_applied, true);
+  assert.equal(latestJson.silver.price_gram_999, 101.25);
+  assert.equal(latestJson.silver.domestic_adjustment_applied, false);
+  assert.equal(latestJson.silver.pricing_basis, "INTERNATIONAL_SPOT_INR_UNCHANGED");
+
+  // 3) Updated config takes effect immediately on API response without modifying D1 raw rows
+  const customEnv = makeEnv(db, {
+    GOLD_BCD_RATE_PERCENT: "6",
+    GOLD_AIDC_RATE_PERCENT: "0",
+    GOLD_DOMESTIC_MARKET_ADJUSTMENT_PERCENT: "1",
+    GOLD_PRICING_CONFIG_VERSION: "in-gold-custom-v2"
+  });
+  const customResp = await handleRequest(new Request("https://worker.example/rates/latest"), customEnv, dec28);
+  assert.equal(customResp.status, 200);
+  const customJson = (await customResp.json()) as {
+    goldPricingConfigVersion: string;
+    gold: { price_gram_24k: number; pricing_config: { combined_multiplier: number } };
+  };
+  // (1 + 0.06 + 0) * 1.01 = 1.0706
+  assert.equal(customJson.goldPricingConfigVersion, "in-gold-custom-v2");
+  assert.equal(customJson.gold.pricing_config.combined_multiplier, 1.0706);
+  assert.equal(customJson.gold.price_gram_24k, applyDomesticGoldMultiplier(10819.5332, "1.0706", 4));
+  // D1 raw row remains untouched
+  assert.equal(db.dailyRates.find((r) => r.metal_type === "GOLD")?.price_gram_24k, 10819.5332);
+
+  // 4) /rates/history respects effective_date: 2026-12-20 stays raw at top level & flags modelled reference; 2026-12-28 uses domestic reference
+  const histResp = await handleRequest(
+    new Request("https://worker.example/rates/history?from=2026-12-20&to=2026-12-28&metal=GOLD"),
+    baseEnv,
+    dec28
+  );
+  assert.equal(histResp.status, 200);
+  const histJson = (await histResp.json()) as {
+    snapshots: Array<{
+      rate_date: string;
+      price_gram_24k: number;
+      domestic_adjustment_applied: boolean;
+      pricing_basis: string;
+      is_modelled_historical: boolean;
+      india_domestic_reference: { pricing_basis: string; is_modelled_historical: boolean };
+    }>;
+  };
+  assert.equal(histJson.snapshots.length, 2);
+  const preRow = histJson.snapshots[0];
+  const postRow = histJson.snapshots[1];
+  assert.equal(preRow.rate_date, "2026-12-20");
+  assert.equal(preRow.price_gram_24k, 10609.7458);
+  assert.equal(preRow.domestic_adjustment_applied, false);
+  assert.equal(preRow.is_modelled_historical, true);
+  assert.equal(preRow.india_domestic_reference.pricing_basis, "MODELLED_HISTORICAL_DOMESTIC_REFERENCE");
+  assert.equal(postRow.rate_date, "2026-12-28");
+  assert.equal(postRow.price_gram_24k, 12595.5055);
+  assert.equal(postRow.domestic_adjustment_applied, true);
+  assert.equal(postRow.pricing_basis, "ACTUAL_CONFIGURED_DOMESTIC_REFERENCE");
+});
+
