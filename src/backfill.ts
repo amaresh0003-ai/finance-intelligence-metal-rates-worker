@@ -26,6 +26,11 @@ export interface WorkerEnv {
   MONTHLY_REQUEST_LIMIT: string;
   PROVIDER_NAME: string;
   HISTORICAL_START_DATE?: string;
+  GOLD_BCD_RATE_PERCENT?: string;
+  GOLD_AIDC_RATE_PERCENT?: string;
+  GOLD_DOMESTIC_MARKET_ADJUSTMENT_PERCENT?: string;
+  GOLD_PRICING_CONFIG_VERSION?: string;
+  GOLD_PRICING_EFFECTIVE_DATE?: string;
 }
 
 export type FetchLike = typeof fetch;

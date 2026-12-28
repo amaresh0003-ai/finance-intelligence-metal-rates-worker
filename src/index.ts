@@ -13,6 +13,10 @@ import {
   type WorkerEnv
 } from "./backfill.ts";
 import { MAX_HISTORY_RANGE_DAYS, addDaysIso, getIstDateParts, isValidIsoDate } from "./dateChunks.ts";
+import {
+  enrichRateRecordWithDomesticPricing,
+  parseAndValidateDomesticGoldPricingConfig
+} from "./domesticGoldPricing.ts";
 
 export type Env = WorkerEnv;
 
@@ -547,6 +551,12 @@ export async function handleRequest(
   }
 
   if (url.pathname === "/rates/latest") {
+    const pricingValidation = parseAndValidateDomesticGoldPricingConfig(env);
+    if (!pricingValidation.ok) {
+      return jsonResponse({ error: pricingValidation.error.code, message: pricingValidation.error.message }, 500, true);
+    }
+    const pricingConfig = pricingValidation.config;
+
     const gold = await env.RATES_DB
       .prepare("SELECT * FROM daily_metal_rates WHERE metal_type = 'GOLD' ORDER BY snapshot_date_ist DESC LIMIT 1")
       .first<Record<string, unknown>>();
@@ -554,32 +564,64 @@ export async function handleRequest(
       .prepare("SELECT * FROM daily_metal_rates WHERE metal_type = 'SILVER' ORDER BY snapshot_date_ist DESC LIMIT 1")
       .first<Record<string, unknown>>();
 
-    return jsonResponse({
-      todayDateIst: todayIst,
-      gold: gold
-        ? {
+    let enrichedGold: Record<string, unknown> | null = null;
+    if (gold) {
+      try {
+        enrichedGold = enrichRateRecordWithDomesticPricing(
+          {
             ...gold,
             rate_date: gold.snapshot_date_ist,
             data_type: "DAILY_10AM_IST_SNAPSHOT",
             source: "goldapi_live_10am_ist",
             unit_basis: "INR_PER_GRAM_PROVIDER",
             isStale: gold.snapshot_date_ist !== todayIst
-          }
-        : null,
-      silver: silver
-        ? {
+          },
+          pricingConfig,
+          { mode: "latest" }
+        );
+      } catch (err) {
+        return jsonResponse(
+          {
+            error: "domestic_gold_pricing_error",
+            message: err instanceof Error ? err.message : "Failed to compute domestic gold reference rate."
+          },
+          500,
+          true
+        );
+      }
+    }
+
+    const enrichedSilver = silver
+      ? enrichRateRecordWithDomesticPricing(
+          {
             ...silver,
             rate_date: silver.snapshot_date_ist,
             data_type: "DAILY_10AM_IST_SNAPSHOT",
             source: "goldapi_live_10am_ist",
             unit_basis: "INR_PER_GRAM_PROVIDER",
             isStale: silver.snapshot_date_ist !== todayIst
-          }
-        : null
+          },
+          pricingConfig,
+          { mode: "latest" }
+        )
+      : null;
+
+    return jsonResponse({
+      todayDateIst: todayIst,
+      goldPricingConfigVersion: pricingConfig.version,
+      goldPricingEffectiveDate: pricingConfig.effectiveDate,
+      gold: enrichedGold,
+      silver: enrichedSilver
     });
   }
 
   if (url.pathname === "/rates/on-date") {
+    const pricingValidation = parseAndValidateDomesticGoldPricingConfig(env);
+    if (!pricingValidation.ok) {
+      return jsonResponse({ error: pricingValidation.error.code, message: pricingValidation.error.message }, 500, true);
+    }
+    const pricingConfig = pricingValidation.config;
+
     const metalFilter = normalizeMetalFilter(url.searchParams.get("metal"));
     if (metalFilter !== "GOLD" && metalFilter !== "SILVER") {
       return jsonResponse(
@@ -605,6 +647,24 @@ export async function handleRequest(
       fetchImpl
     );
 
+    const enrichedResult = {
+      ...result,
+      snapshot: result.snapshot
+        ? enrichRateRecordWithDomesticPricing(
+            result.snapshot as unknown as Record<string, unknown>,
+            pricingConfig,
+            { mode: "historical" }
+          )
+        : null,
+      previousAvailableSnapshot: result.previousAvailableSnapshot
+        ? enrichRateRecordWithDomesticPricing(
+            result.previousAvailableSnapshot as unknown as Record<string, unknown>,
+            pricingConfig,
+            { mode: "historical" }
+          )
+        : null
+    };
+
     const httpStatus = result.ok
       ? 200
       : result.status === "INVALID_DATE"
@@ -617,7 +677,7 @@ export async function handleRequest(
               ? 502
               : 503;
 
-    return jsonResponse(result, httpStatus, !result.ok);
+    return jsonResponse(enrichedResult, httpStatus, !result.ok);
   }
 
   if (url.pathname === "/rates/history") {
@@ -665,6 +725,12 @@ export async function handleRequest(
     const limitParam = parseInt(url.searchParams.get("limit") || String(defaultLimit), 10);
     const limit = Number.isFinite(limitParam) ? Math.min(Math.max(limitParam, 1), maxLimit) : defaultLimit;
 
+    const pricingValidation = parseAndValidateDomesticGoldPricingConfig(env);
+    if (!pricingValidation.ok) {
+      return jsonResponse({ error: pricingValidation.error.code, message: pricingValidation.error.message }, 500, true);
+    }
+    const pricingConfig = pricingValidation.config;
+
     const mergedDaily = await queryMergedRates(env.RATES_DB, defaultFrom, defaultTo, metalFilter);
 
     if (aggregationRaw === "monthly") {
@@ -680,6 +746,9 @@ export async function handleRequest(
         to: defaultTo,
         metal: metalFilter,
         aggregation: "monthly",
+        goldPricingConfigVersion: pricingConfig.version,
+        goldPricingEffectiveDate: pricingConfig.effectiveDate,
+        monthlyRateBasis: "INTERNATIONAL_SPOT_INR_RAW",
         page,
         limit,
         totalItems,
@@ -690,10 +759,16 @@ export async function handleRequest(
       });
     }
 
-    const totalItems = mergedDaily.length;
+    const enrichedDaily = mergedDaily.map((row) =>
+      enrichRateRecordWithDomesticPricing(row as unknown as Record<string, unknown>, pricingConfig, {
+        mode: "historical"
+      })
+    );
+
+    const totalItems = enrichedDaily.length;
     const totalPages = Math.max(1, Math.ceil(totalItems / limit));
     const offset = (page - 1) * limit;
-    const pagedDaily = mergedDaily.slice(offset, offset + limit);
+    const pagedDaily = enrichedDaily.slice(offset, offset + limit);
 
     return jsonResponse({
       todayDateIst: todayIst,
@@ -701,6 +776,8 @@ export async function handleRequest(
       to: defaultTo,
       metal: metalFilter,
       aggregation: "daily",
+      goldPricingConfigVersion: pricingConfig.version,
+      goldPricingEffectiveDate: pricingConfig.effectiveDate,
       page,
       limit,
       totalItems,
