@@ -38,6 +38,18 @@ multiplier = (1 + BCD/100 + AIDC/100) * (1 + DOMESTIC_MARKET_ADJUSTMENT/100)
 
 To update parameters later without rebuilding Android, edit those `[vars]` in `wrangler.toml` (bump `GOLD_PRICING_CONFIG_VERSION` and `GOLD_PRICING_EFFECTIVE_DATE`) and run `npx wrangler deploy`.
 
+## IBJA Silver 999 Domestic Reference Pricing
+- **Verified Source Status:** Neither `https://ibja.co/` nor `https://www.ibjarates.com/` provides a free, authorized public JSON API. Official IBJA Silver 999 AM/PM benchmark rates require an authorized paid subscription feed.
+- **No Fabrication / No Scraping:** The Worker never scrapes `ibjarates.com`, never invents an API endpoint, and never labels GoldAPI international spot Silver as IBJA.
+- **Conversion:** When verified rows exist in the additive D1 table `ibja_silver_daily_rates` (keyed by `(business_date, session)` with `session IN ('AM', 'PM')`), the Worker converts INR-per-kg to INR-per-gram via exact BigInt math (`rate_per_kg / 1000`, e.g., `₹147,800/kg → ₹147.80/g`) with **no** Gold BCD/AIDC/1.23% multiplier, GST, or premiums.
+- **Session Selection:** Prefers `PM`; falls back to `AM` only when `PM` is unavailable on the latest business day.
+- **When Unavailable:** `/rates/latest` returns `ibja_status: "UNAVAILABLE_NO_AUTHORIZED_SOURCE"` and keeps GoldAPI international Silver spot unchanged.
+
+## Daily Price Movement (Gold & Silver)
+- `GET /rates/latest` returns `daily_change` comparing today's valid domestic reference rate against the previous available valid business-day domestic reference rate (handles weekends/holidays automatically).
+- Strictly enforces same metal, same purity, same domestic `pricing_basis`, and same `session` (`DAILY_10AM_IST`-to-`DAILY_10AM_IST` for Gold; `PM`-to-`PM` or `AM`-to-`AM` for IBJA Silver). Never mixes AM/PM, international spot vs domestic, or stale/invalid values.
+
+
 ## Deployment Steps (run on your machine)
 ```bash
 cd app/cloudflare/metal-rates-worker

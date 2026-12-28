@@ -31,3 +31,8 @@ database_id = "578a3703-2c80-4d9c-ad71-bbc65cd3165a"
 # Store sensitive credentials ONLY in Cloudflare Worker Secrets (never in wrangler.toml, Android, or GitHub):
 #   wrangler secret put GOLDAPI_API_KEY
 #   wrangler secret put HISTORY_BACKFILL_TOKEN
+#
+# Optional future authorized IBJA Silver 999 subscription API (no free public API exists):
+#   Add non-secret var IBJA_SILVER_API_URL in [vars] ONLY after subscribing to an authorized feed.
+#   wrangler secret put IBJA_API_KEY
+
