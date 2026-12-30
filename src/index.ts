@@ -15,19 +15,15 @@ import {
 import { MAX_HISTORY_RANGE_DAYS, addDaysIso, getIstDateParts, isValidIsoDate } from "./dateChunks.ts";
 import {
   enrichRateRecordWithDomesticPricing,
-  parseAndValidateDomesticGoldPricingConfig
+  parseAndValidateDomesticGoldPricingConfig,
+  type DomesticGoldPricingConfig
 } from "./domesticGoldPricing.ts";
 import {
-  IBJA_SILVER_PRICING_BASIS,
-  IBJA_SILVER_UNAVAILABLE_MESSAGE,
-  IBJA_SILVER_UNAVAILABLE_STATUS,
   computeDailyPriceMovement,
-  findPreviousSameSessionIbjaSnapshot,
-  normalizeIbjaSilverRecord,
-  selectPreferredIbjaSession,
+  enrichSilverRateRecordWithDomesticPricing,
+  parseAndValidateDomesticSilverPricingConfig,
   type DailyPriceMovement,
-  type IbjaSilverDomesticSnapshot,
-  type IbjaSilverRawRecord
+  type DomesticSilverPricingConfig
 } from "./domesticSilverPricing.ts";
 
 export type Env = WorkerEnv;
@@ -138,6 +134,68 @@ function primaryGramRate(row: CombinedRateRecord): number | null {
   return row.metal_type === "GOLD"
     ? (row.price_gram_24k ?? row.price_gram_999)
     : (row.price_gram_999 ?? row.price_gram_24k);
+}
+
+function enrichMetalRecord<T extends Record<string, unknown>>(
+  row: T,
+  goldConfig: DomesticGoldPricingConfig,
+  silverConfig: DomesticSilverPricingConfig,
+  options: { mode: "latest" | "historical" }
+): T & Record<string, unknown> {
+  const metalType = String(row.metal_type ?? "").toUpperCase();
+  if (metalType === "SILVER") {
+    return enrichSilverRateRecordWithDomesticPricing(row, silverConfig, options);
+  }
+  return enrichRateRecordWithDomesticPricing(row, goldConfig, options);
+}
+
+function computeMovementBetweenEnriched(
+  metalType: "GOLD" | "SILVER",
+  currentEnriched: Record<string, unknown>,
+  previousEnriched: Record<string, unknown> | null,
+  currentIsStale: boolean
+): DailyPriceMovement | null {
+  if (!previousEnriched) return null;
+  const purity = metalType === "GOLD" ? "24K" : "999";
+  const curDom = (currentEnriched.india_domestic_reference as Record<string, unknown> | undefined) ?? null;
+  const rateKey = metalType === "GOLD" ? "price_gram_24k" : "price_gram_999";
+  const curRateRaw = curDom?.[rateKey] ?? currentEnriched[rateKey];
+  const prevRateRaw = previousEnriched[rateKey];
+
+  return computeDailyPriceMovement(
+    {
+      metal_type: metalType,
+      purity,
+      rate_date: String(currentEnriched.rate_date ?? currentEnriched.snapshot_date_ist ?? ""),
+      session: "DAILY_10AM_IST",
+      pricing_basis: String(currentEnriched.pricing_basis ?? ""),
+      rate_per_gram: curRateRaw != null ? Number(curRateRaw) : null,
+      is_stale: currentIsStale
+    },
+    {
+      metal_type: metalType,
+      purity,
+      rate_date: String(previousEnriched.rate_date ?? previousEnriched.snapshot_date_ist ?? ""),
+      session: "DAILY_10AM_IST",
+      pricing_basis: String(previousEnriched.pricing_basis ?? ""),
+      rate_per_gram: prevRateRaw != null ? Number(prevRateRaw) : null,
+      is_stale: false
+    }
+  );
+}
+
+function toCompactPreviousRef(prev: Record<string, unknown> | null): Record<string, unknown> | null {
+  if (!prev) return null;
+  const metalType = String(prev.metal_type ?? "").toUpperCase();
+  const dom = (prev.india_domestic_reference as Record<string, unknown> | undefined) ?? null;
+  return {
+    rate_date: String(prev.rate_date ?? prev.snapshot_date_ist ?? ""),
+    pricing_basis: String(prev.pricing_basis ?? ""),
+    price_gram_24k: metalType === "GOLD" ? (prev.price_gram_24k ?? null) : null,
+    price_gram_999: metalType === "SILVER" ? (prev.price_gram_999 ?? null) : (prev.price_gram_999 ?? prev.price_gram_24k ?? null),
+    display_price_gram_24k: metalType === "GOLD" ? (dom?.display_price_gram_24k ?? null) : null,
+    display_price_gram_999: metalType === "SILVER" ? (dom?.display_price_gram_999 ?? null) : null
+  };
 }
 
 export async function queryMergedRates(
@@ -563,217 +621,124 @@ export async function handleRequest(
   }
 
   if (url.pathname === "/rates/latest") {
-    const pricingValidation = parseAndValidateDomesticGoldPricingConfig(env);
-    if (!pricingValidation.ok) {
-      return jsonResponse({ error: pricingValidation.error.code, message: pricingValidation.error.message }, 500, true);
+    const goldValidation = parseAndValidateDomesticGoldPricingConfig(env);
+    if (!goldValidation.ok) {
+      return jsonResponse({ error: goldValidation.error.code, message: goldValidation.error.message }, 500, true);
     }
-    const pricingConfig = pricingValidation.config;
+    const silverValidation = parseAndValidateDomesticSilverPricingConfig(env);
+    if (!silverValidation.ok) {
+      return jsonResponse({ error: silverValidation.error.code, message: silverValidation.error.message }, 500, true);
+    }
+    const goldConfig = goldValidation.config;
+    const silverConfig = silverValidation.config;
 
-    const gold = await env.RATES_DB
-      .prepare("SELECT * FROM daily_metal_rates WHERE metal_type = 'GOLD' ORDER BY snapshot_date_ist DESC LIMIT 1")
-      .first<Record<string, unknown>>();
-    const silver = await env.RATES_DB
-      .prepare("SELECT * FROM daily_metal_rates WHERE metal_type = 'SILVER' ORDER BY snapshot_date_ist DESC LIMIT 1")
-      .first<Record<string, unknown>>();
+    const buildLatestEnrichedMetal = async (
+      metalType: "GOLD" | "SILVER"
+    ): Promise<Record<string, unknown> | null> => {
+      const latestRow = await env.RATES_DB
+        .prepare(`SELECT * FROM daily_metal_rates WHERE metal_type = '${metalType}' ORDER BY snapshot_date_ist DESC LIMIT 1`)
+        .first<Record<string, unknown>>();
+      if (!latestRow) return null;
 
-    let enrichedGold: Record<string, unknown> | null = null;
-    if (gold) {
-      try {
-        enrichedGold = enrichRateRecordWithDomesticPricing(
-          {
-            ...gold,
-            rate_date: gold.snapshot_date_ist,
-            data_type: "DAILY_10AM_IST_SNAPSHOT",
-            source: "goldapi_live_10am_ist",
-            unit_basis: "INR_PER_GRAM_PROVIDER",
-            isStale: gold.snapshot_date_ist !== todayIst
-          },
-          pricingConfig,
-          { mode: "latest" }
-        );
+      const isStale = latestRow.snapshot_date_ist !== todayIst;
+      let enriched = enrichMetalRecord(
+        {
+          ...latestRow,
+          rate_date: latestRow.snapshot_date_ist,
+          data_type: "DAILY_10AM_IST_SNAPSHOT",
+          source: "goldapi_live_10am_ist",
+          unit_basis: "INR_PER_GRAM_PROVIDER",
+          isStale
+        },
+        goldConfig,
+        silverConfig,
+        { mode: "latest" }
+      );
 
-        const prevGold = await env.RATES_DB
-          .prepare(
-            "SELECT * FROM daily_metal_rates WHERE metal_type = 'GOLD' AND snapshot_date_ist < ? ORDER BY snapshot_date_ist DESC LIMIT 1"
-          )
-          .bind(String(gold.snapshot_date_ist))
-          .first<Record<string, unknown>>();
+      const prevRow = await env.RATES_DB
+        .prepare(
+          `SELECT * FROM daily_metal_rates WHERE metal_type = '${metalType}' AND snapshot_date_ist < ? ORDER BY snapshot_date_ist DESC LIMIT 1`
+        )
+        .bind(String(latestRow.snapshot_date_ist))
+        .first<Record<string, unknown>>();
 
-        let prevGoldEnriched: Record<string, unknown> | null = null;
-        if (prevGold) {
-          prevGoldEnriched = enrichRateRecordWithDomesticPricing(
+      const prevEnriched = prevRow
+        ? enrichMetalRecord(
             {
-              ...prevGold,
-              rate_date: prevGold.snapshot_date_ist,
+              ...prevRow,
+              rate_date: prevRow.snapshot_date_ist,
               data_type: "DAILY_10AM_IST_SNAPSHOT",
               source: "goldapi_live_10am_ist",
               unit_basis: "INR_PER_GRAM_PROVIDER",
               isStale: false
             },
-            pricingConfig,
+            goldConfig,
+            silverConfig,
             { mode: "historical" }
-          );
-        }
+          )
+        : null;
 
-        const goldDomCur = (enrichedGold.india_domestic_reference as Record<string, unknown> | undefined) ?? null;
-        const goldMovement: DailyPriceMovement | null = computeDailyPriceMovement(
-          {
-            metal_type: "GOLD",
-            purity: "24K",
-            rate_date: String(enrichedGold.rate_date ?? gold.snapshot_date_ist),
-            session: "DAILY_10AM_IST",
-            pricing_basis: String(enrichedGold.pricing_basis ?? ""),
-            rate_per_gram:
-              goldDomCur?.price_gram_24k != null
-                ? Number(goldDomCur.price_gram_24k)
-                : enrichedGold.price_gram_24k != null
-                  ? Number(enrichedGold.price_gram_24k)
-                  : null,
-            is_stale: gold.snapshot_date_ist !== todayIst
-          },
-          prevGoldEnriched
-            ? {
-                metal_type: "GOLD",
-                purity: "24K",
-                rate_date: String(prevGoldEnriched.rate_date ?? prevGold?.snapshot_date_ist ?? ""),
-                session: "DAILY_10AM_IST",
-                pricing_basis: String(prevGoldEnriched.pricing_basis ?? ""),
-                rate_per_gram:
-                  prevGoldEnriched.price_gram_24k != null ? Number(prevGoldEnriched.price_gram_24k) : null,
-                is_stale: false
-              }
-            : null
-        );
+      const movement = computeMovementBetweenEnriched(metalType, enriched, prevEnriched, isStale);
 
-        enrichedGold = {
-          ...enrichedGold,
-          session: "DAILY_10AM_IST",
-          previous_domestic_reference: goldMovement ? prevGoldEnriched : null,
-          daily_change: goldMovement
-        };
-      } catch (err) {
-        return jsonResponse(
-          {
-            error: "domestic_gold_pricing_error",
-            message: err instanceof Error ? err.message : "Failed to compute domestic gold reference rate."
-          },
-          500,
-          true
-        );
-      }
-    }
+      enriched = {
+        ...enriched,
+        session: "DAILY_10AM_IST",
+        previous_domestic_reference: movement ? prevEnriched : null,
+        daily_change: movement
+      };
+      return enriched;
+    };
 
-    // Safely query optional additive IBJA Silver 999 table (tolerates remote D1 before schema migration).
-    const ibjaRecords: IbjaSilverDomesticSnapshot[] = [];
+    let enrichedGold: Record<string, unknown> | null = null;
     try {
-      const ibjaRes = await env.RATES_DB
-        .prepare("SELECT * FROM ibja_silver_daily_rates ORDER BY business_date DESC LIMIT 30")
-        .all<Record<string, unknown>>();
-      for (const row of ibjaRes.results ?? []) {
-        const normalized = normalizeIbjaSilverRecord({
-          business_date: String(row.business_date ?? ""),
-          session: String(row.session ?? "") as "AM" | "PM",
-          rate_per_kg_inr: Number(row.rate_per_kg_inr),
-          currency: String(row.currency ?? "") as "INR",
-          rate_per_gram_999: row.rate_per_gram_999 != null ? Number(row.rate_per_gram_999) : null,
-          source: row.source != null ? String(row.source) : undefined,
-          pricing_basis: row.pricing_basis != null ? String(row.pricing_basis) : undefined,
-          captured_timestamp_ms: row.captured_timestamp_ms != null ? Number(row.captured_timestamp_ms) : 0
-        } satisfies IbjaSilverRawRecord);
-        if (normalized) {
-          ibjaRecords.push(normalized);
-        }
-      }
-    } catch {
-      // Table not yet migrated on remote D1; treat as unavailable without breaking existing GoldAPI response.
+      enrichedGold = await buildLatestEnrichedMetal("GOLD");
+    } catch (err) {
+      return jsonResponse(
+        {
+          error: "domestic_gold_pricing_error",
+          message: err instanceof Error ? err.message : "Failed to compute domestic gold reference rate."
+        },
+        500,
+        true
+      );
     }
 
-    const ibjaPreferred = selectPreferredIbjaSession(ibjaRecords);
-    const ibjaPrevSameSession = ibjaPreferred
-      ? findPreviousSameSessionIbjaSnapshot(ibjaRecords, ibjaPreferred)
-      : null;
-    const ibjaMovement: DailyPriceMovement | null = ibjaPreferred
-      ? computeDailyPriceMovement(
-          {
-            metal_type: "SILVER",
-            purity: "999",
-            rate_date: ibjaPreferred.business_date,
-            session: ibjaPreferred.session,
-            pricing_basis: IBJA_SILVER_PRICING_BASIS,
-            rate_per_gram: ibjaPreferred.rate_per_gram_999,
-            is_stale: ibjaPreferred.business_date !== todayIst
-          },
-          ibjaPrevSameSession
-            ? {
-                metal_type: "SILVER",
-                purity: "999",
-                rate_date: ibjaPrevSameSession.business_date,
-                session: ibjaPrevSameSession.session,
-                pricing_basis: ibjaPrevSameSession.pricing_basis,
-                rate_per_gram: ibjaPrevSameSession.rate_per_gram_999,
-                is_stale: false
-              }
-            : null
-        )
-      : null;
-
-    const ibjaSummary = ibjaPreferred
-      ? {
-          status: "AVAILABLE",
-          message: null,
-          session: ibjaPreferred.session,
-          current: ibjaPreferred,
-          previous: ibjaPrevSameSession,
-          daily_change: ibjaMovement
-        }
-      : {
-          status: IBJA_SILVER_UNAVAILABLE_STATUS,
-          message: IBJA_SILVER_UNAVAILABLE_MESSAGE,
-          session: null,
-          current: null,
-          previous: null,
-          daily_change: null
-        };
-
-    const enrichedSilver = silver
-      ? {
-          ...enrichRateRecordWithDomesticPricing(
-            {
-              ...silver,
-              rate_date: silver.snapshot_date_ist,
-              data_type: "DAILY_10AM_IST_SNAPSHOT",
-              source: "goldapi_live_10am_ist",
-              unit_basis: "INR_PER_GRAM_PROVIDER",
-              isStale: silver.snapshot_date_ist !== todayIst
-            },
-            pricingConfig,
-            { mode: "latest" }
-          ),
-          ibja_status: ibjaSummary.status,
-          ibja_message: ibjaSummary.message,
-          session: ibjaSummary.session,
-          ibja_domestic_reference: ibjaSummary.current,
-          previous_domestic_reference: ibjaSummary.previous,
-          daily_change: ibjaSummary.daily_change
-        }
-      : null;
+    let enrichedSilver: Record<string, unknown> | null = null;
+    try {
+      enrichedSilver = await buildLatestEnrichedMetal("SILVER");
+    } catch (err) {
+      return jsonResponse(
+        {
+          error: "domestic_silver_pricing_error",
+          message: err instanceof Error ? err.message : "Failed to compute domestic silver reference rate."
+        },
+        500,
+        true
+      );
+    }
 
     return jsonResponse({
       todayDateIst: todayIst,
-      goldPricingConfigVersion: pricingConfig.version,
-      goldPricingEffectiveDate: pricingConfig.effectiveDate,
+      goldPricingConfigVersion: goldConfig.version,
+      goldPricingEffectiveDate: goldConfig.effectiveDate,
+      silverPricingConfigVersion: silverConfig.version,
+      silverPricingEffectiveDate: silverConfig.effectiveDate,
       gold: enrichedGold,
-      silver: enrichedSilver,
-      ibjaSilver: ibjaSummary
+      silver: enrichedSilver
     });
   }
 
   if (url.pathname === "/rates/on-date") {
-    const pricingValidation = parseAndValidateDomesticGoldPricingConfig(env);
-    if (!pricingValidation.ok) {
-      return jsonResponse({ error: pricingValidation.error.code, message: pricingValidation.error.message }, 500, true);
+    const goldValidation = parseAndValidateDomesticGoldPricingConfig(env);
+    if (!goldValidation.ok) {
+      return jsonResponse({ error: goldValidation.error.code, message: goldValidation.error.message }, 500, true);
     }
-    const pricingConfig = pricingValidation.config;
+    const silverValidation = parseAndValidateDomesticSilverPricingConfig(env);
+    if (!silverValidation.ok) {
+      return jsonResponse({ error: silverValidation.error.code, message: silverValidation.error.message }, 500, true);
+    }
+    const goldConfig = goldValidation.config;
+    const silverConfig = silverValidation.config;
 
     const metalFilter = normalizeMetalFilter(url.searchParams.get("metal"));
     if (metalFilter !== "GOLD" && metalFilter !== "SILVER") {
@@ -800,22 +765,66 @@ export async function handleRequest(
       fetchImpl
     );
 
+    let prevEnriched = result.previousAvailableSnapshot
+      ? enrichMetalRecord(
+          result.previousAvailableSnapshot as unknown as Record<string, unknown>,
+          goldConfig,
+          silverConfig,
+          { mode: "historical" }
+        )
+      : null;
+
+    let snapEnriched = result.snapshot
+      ? enrichMetalRecord(
+          result.snapshot as unknown as Record<string, unknown>,
+          goldConfig,
+          silverConfig,
+          { mode: "historical" }
+        )
+      : null;
+
+    if (snapEnriched) {
+      const snapDate = String(snapEnriched.rate_date ?? snapEnriched.snapshot_date_ist ?? "");
+      if (!prevEnriched && isValidIsoDate(snapDate)) {
+        const priorDailyRow = await env.RATES_DB
+          .prepare(
+            `SELECT * FROM daily_metal_rates WHERE metal_type = ? AND snapshot_date_ist < ? ORDER BY snapshot_date_ist DESC LIMIT 1`
+          )
+          .bind(metalFilter, snapDate)
+          .first<Record<string, unknown>>();
+        if (priorDailyRow) {
+          prevEnriched = enrichMetalRecord(
+            {
+              ...priorDailyRow,
+              rate_date: priorDailyRow.snapshot_date_ist,
+              data_type: "DAILY_10AM_IST_SNAPSHOT",
+              source: "goldapi_live_10am_ist",
+              unit_basis: "INR_PER_GRAM_PROVIDER",
+              isStale: false
+            },
+            goldConfig,
+            silverConfig,
+            { mode: "historical" }
+          );
+        }
+      }
+      const movement = computeMovementBetweenEnriched(metalFilter, snapEnriched, prevEnriched, false);
+      snapEnriched = {
+        ...snapEnriched,
+        session: "DAILY_10AM_IST",
+        previous_domestic_reference: movement ? prevEnriched : null,
+        daily_change: movement
+      };
+    }
+
     const enrichedResult = {
       ...result,
-      snapshot: result.snapshot
-        ? enrichRateRecordWithDomesticPricing(
-            result.snapshot as unknown as Record<string, unknown>,
-            pricingConfig,
-            { mode: "historical" }
-          )
-        : null,
-      previousAvailableSnapshot: result.previousAvailableSnapshot
-        ? enrichRateRecordWithDomesticPricing(
-            result.previousAvailableSnapshot as unknown as Record<string, unknown>,
-            pricingConfig,
-            { mode: "historical" }
-          )
-        : null
+      goldPricingConfigVersion: goldConfig.version,
+      goldPricingEffectiveDate: goldConfig.effectiveDate,
+      silverPricingConfigVersion: silverConfig.version,
+      silverPricingEffectiveDate: silverConfig.effectiveDate,
+      snapshot: snapEnriched,
+      previousAvailableSnapshot: prevEnriched
     };
 
     const httpStatus = result.ok
@@ -878,11 +887,16 @@ export async function handleRequest(
     const limitParam = parseInt(url.searchParams.get("limit") || String(defaultLimit), 10);
     const limit = Number.isFinite(limitParam) ? Math.min(Math.max(limitParam, 1), maxLimit) : defaultLimit;
 
-    const pricingValidation = parseAndValidateDomesticGoldPricingConfig(env);
-    if (!pricingValidation.ok) {
-      return jsonResponse({ error: pricingValidation.error.code, message: pricingValidation.error.message }, 500, true);
+    const goldValidation = parseAndValidateDomesticGoldPricingConfig(env);
+    if (!goldValidation.ok) {
+      return jsonResponse({ error: goldValidation.error.code, message: goldValidation.error.message }, 500, true);
     }
-    const pricingConfig = pricingValidation.config;
+    const silverValidation = parseAndValidateDomesticSilverPricingConfig(env);
+    if (!silverValidation.ok) {
+      return jsonResponse({ error: silverValidation.error.code, message: silverValidation.error.message }, 500, true);
+    }
+    const goldConfig = goldValidation.config;
+    const silverConfig = silverValidation.config;
 
     const mergedDaily = await queryMergedRates(env.RATES_DB, defaultFrom, defaultTo, metalFilter);
 
@@ -899,8 +913,10 @@ export async function handleRequest(
         to: defaultTo,
         metal: metalFilter,
         aggregation: "monthly",
-        goldPricingConfigVersion: pricingConfig.version,
-        goldPricingEffectiveDate: pricingConfig.effectiveDate,
+        goldPricingConfigVersion: goldConfig.version,
+        goldPricingEffectiveDate: goldConfig.effectiveDate,
+        silverPricingConfigVersion: silverConfig.version,
+        silverPricingEffectiveDate: silverConfig.effectiveDate,
         monthlyRateBasis: "INTERNATIONAL_SPOT_INR_RAW",
         page,
         limit,
@@ -912,11 +928,21 @@ export async function handleRequest(
       });
     }
 
-    const enrichedDaily = mergedDaily.map((row) =>
-      enrichRateRecordWithDomesticPricing(row as unknown as Record<string, unknown>, pricingConfig, {
+    const lastEnrichedByMetal = new Map<"GOLD" | "SILVER", Record<string, unknown>>();
+    const enrichedDaily = mergedDaily.map((row) => {
+      const enriched = enrichMetalRecord(row as unknown as Record<string, unknown>, goldConfig, silverConfig, {
         mode: "historical"
-      })
-    );
+      });
+      const prevEnriched = lastEnrichedByMetal.get(row.metal_type) ?? null;
+      const movement = computeMovementBetweenEnriched(row.metal_type, enriched, prevEnriched, false);
+      lastEnrichedByMetal.set(row.metal_type, enriched);
+      return {
+        ...enriched,
+        session: "DAILY_10AM_IST",
+        previous_domestic_reference: movement ? toCompactPreviousRef(prevEnriched) : null,
+        daily_change: movement
+      };
+    });
 
     const totalItems = enrichedDaily.length;
     const totalPages = Math.max(1, Math.ceil(totalItems / limit));
@@ -929,8 +955,10 @@ export async function handleRequest(
       to: defaultTo,
       metal: metalFilter,
       aggregation: "daily",
-      goldPricingConfigVersion: pricingConfig.version,
-      goldPricingEffectiveDate: pricingConfig.effectiveDate,
+      goldPricingConfigVersion: goldConfig.version,
+      goldPricingEffectiveDate: goldConfig.effectiveDate,
+      silverPricingConfigVersion: silverConfig.version,
+      silverPricingEffectiveDate: silverConfig.effectiveDate,
       page,
       limit,
       totalItems,

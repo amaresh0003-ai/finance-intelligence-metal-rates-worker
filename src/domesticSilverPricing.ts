@@ -1,57 +1,74 @@
 import { isValidIsoDate } from "./dateChunks.ts";
+import {
+  applyDomesticMultiplier,
+  formatIstTimestampLabel,
+  isValidatedPerGramInrUnit,
+  parseAndValidateDomesticPricingConfig,
+  roundCurrency2dp,
+  type ConfigValidationResult,
+  type DomesticPricingConfig,
+  type PricingBasis,
+  type PricingConfigSummary
+} from "./domesticGoldPricing.ts";
 
 /**
- * IBJA (India Bullion and Jewellers Association) Silver 999 Domestic Benchmark &
+ * India Silver Reference Rate calculation (using GoldAPI INR-per-gram spot data) &
  * Shared Daily Price Movement Engine (Gold & Silver).
  *
- * VERIFIED DATA SOURCE STATUS:
- * - Neither https://ibja.co/ nor https://www.ibjarates.com/ provides a free, authorized public JSON API.
- * - Official IBJA Silver 999 AM/PM rates are distributed via paid/authorized subscription feeds
- *   (e.g., official IBJA API / authorized portal indiagoldratesapi.com).
- * - This Worker NEVER scrapes ibjarates.com, NEVER invents an API endpoint, and NEVER labels
- *   GoldAPI international spot Silver as IBJA domestic benchmark data.
- * - Until an authorized IBJA feed is configured (via optional IBJA_SILVER_API_URL + IBJA_API_KEY secret
- *   and/or verified rows in `ibja_silver_daily_rates`), Silver responses clearly report
- *   `ibja_status: "UNAVAILABLE_NO_AUTHORIZED_SOURCE"` and keep GoldAPI spot unchanged.
+ * GoldAPI (https://www.goldapi.io/) is the sole provider for both Gold and Silver.
+ * Raw international INR-per-gram spot prices are ALWAYS preserved untouched in D1.
+ * Domestic reference rates are computed strictly at API response serialization time
+ * using exact BigInt fixed-point decimal arithmetic (zero IEEE-754 drift, never applied twice):
  *
- * CONVERSION:
- *   Silver rate per gram (INR) = IBJA Silver 999 rate per kg (INR) / 1000
- *   Example: ₹147,800 / kg -> ₹147.80 / g
- *   No Gold BCD/AIDC/1.23% multiplier, GST, making charges, or retail premiums are applied.
+ *   customsFactor = 1 + (SILVER_BCD_RATE_PERCENT / 100) + (SILVER_AIDC_RATE_PERCENT / 100)
+ *   marketFactor  = 1 + (SILVER_DOMESTIC_MARKET_ADJUSTMENT_PERCENT / 100)
+ *   combinedMultiplier = customsFactor * marketFactor
+ *
+ * With default parameters (BCD=10%, AIDC=5%, Domestic Market Adjustment=1.23%):
+ *   combinedMultiplier = (1 + 0.10 + 0.05) * (1 + 0.0123) = 1.15 * 1.0123 = 1.164145
+ *   Example: 123.7032 * 1.164145 = 144.008461764 -> internal 4dp: 144.0085, display 2dp: 144.01
+ *
+ * Note: The domestic market adjustment is a market-calibration factor, NOT a government tax.
  */
 
-export type IbjaSession = "AM" | "PM";
-export type RateSession = IbjaSession | "DAILY_10AM_IST";
+export type RateSession = "DAILY_10AM_IST";
 export type DailyMovementDirection = "UP" | "DOWN" | "UNCHANGED";
 
-export interface IbjaSilverRawRecord {
-  business_date: string; // YYYY-MM-DD
-  session: IbjaSession;
-  rate_per_kg_inr: number;
-  currency: "INR";
-  rate_per_gram_999?: number | null;
-  source?: string;
-  pricing_basis?: string;
-  captured_timestamp_ms?: number;
+export interface DomesticSilverPricingEnv {
+  SILVER_BCD_RATE_PERCENT?: string;
+  SILVER_AIDC_RATE_PERCENT?: string;
+  SILVER_DOMESTIC_MARKET_ADJUSTMENT_PERCENT?: string;
+  SILVER_PRICING_CONFIG_VERSION?: string;
+  SILVER_PRICING_EFFECTIVE_DATE?: string;
 }
 
-export interface IbjaSilverDomesticSnapshot {
-  metal_type: "SILVER";
-  business_date: string;
-  snapshot_date_ist: string;
-  rate_date: string;
-  session: IbjaSession;
+export type DomesticSilverPricingConfig = DomesticPricingConfig;
+
+export interface SilverRatePerGramSet {
+  price_gram_24k: null;
+  price_gram_22k: null;
+  price_gram_20k: null;
+  price_gram_18k: null;
+  price_gram_14k: null;
+  price_gram_999: number | null;
   currency: "INR";
-  purity: "999";
-  rate_per_kg_inr: number;
-  rate_per_gram_999: number;
-  display_rate_per_gram_999: number;
-  unit_basis: "INR_PER_GRAM_FROM_IBJA_KG";
-  pricing_basis: "IBJA_SILVER_999_DOMESTIC_REFERENCE";
-  source: string;
-  captured_timestamp_ms: number;
-  domestic_adjustment_applied: true;
-  gold_multiplier_applied: false;
+  unit: "INR_PER_GRAM";
+}
+
+export interface SilverDomesticReferenceSet extends SilverRatePerGramSet {
+  display_price_gram_24k: null;
+  display_price_gram_22k: null;
+  display_price_gram_20k: null;
+  display_price_gram_18k: null;
+  display_price_gram_14k: null;
+  display_price_gram_999: number | null;
+  pricing_basis: Exclude<PricingBasis, "INTERNATIONAL_SPOT_INR_UNCHANGED">;
+  is_modelled_historical: boolean;
+  note?: string;
+}
+
+export interface EnrichSilverOptions {
+  mode: "latest" | "historical";
 }
 
 export interface MovementCandidate {
@@ -78,36 +95,151 @@ export interface DailyPriceMovement {
   formatted_change: string; // e.g. "+₹100.00 ▲", "−₹100.00 ▼", "₹0.00 —"
 }
 
-export const IBJA_SILVER_PRICING_BASIS = "IBJA_SILVER_999_DOMESTIC_REFERENCE";
-export const IBJA_SILVER_UNAVAILABLE_STATUS = "UNAVAILABLE_NO_AUTHORIZED_SOURCE";
-export const IBJA_SILVER_UNAVAILABLE_MESSAGE =
-  "Official IBJA Silver 999 requires an authorized subscription API (no free public API exists). GoldAPI international spot is kept separate and is not labelled as IBJA.";
-
-const DECIMAL_RE = /^\d+(?:\.\d+)?$/;
-
-function parsePositiveDecimalToScaled(raw: string, scaleDecimals = 8): bigint | null {
-  const s = raw.trim();
-  if (!DECIMAL_RE.test(s)) return null;
-  const [intPart, fracPart = ""] = s.split(".");
-  if (fracPart.length > scaleDecimals) return null;
-  return BigInt(intPart) * 10n ** BigInt(scaleDecimals) + BigInt(fracPart.padEnd(scaleDecimals, "0"));
+export function parseAndValidateDomesticSilverPricingConfig(
+  env: DomesticSilverPricingEnv
+): ConfigValidationResult<"SILVER"> {
+  return parseAndValidateDomesticPricingConfig("SILVER", {
+    bcdRatePercent: env.SILVER_BCD_RATE_PERCENT,
+    aidcRatePercent: env.SILVER_AIDC_RATE_PERCENT,
+    domesticMarketAdjustmentPercent: env.SILVER_DOMESTIC_MARKET_ADJUSTMENT_PERCENT,
+    configVersion: env.SILVER_PRICING_CONFIG_VERSION,
+    effectiveDate: env.SILVER_PRICING_EFFECTIVE_DATE
+  });
 }
 
-function formatScaledFixed(value: bigint, scaleDecimals: number, outDecimals: number): string {
-  const isNeg = value < 0n;
-  const abs = isNeg ? -value : value;
-  const factor = 10n ** BigInt(scaleDecimals);
-  const intPart = abs / factor;
-  const fullFrac = (abs % factor).toString().padStart(scaleDecimals, "0");
-  let kept = fullFrac.slice(0, outDecimals);
-  if (outDecimals < scaleDecimals && fullFrac.charAt(outDecimals) >= "5") {
-    const bumped = BigInt(intPart.toString() + kept) + 1n;
-    const bumpedStr = bumped.toString().padStart(outDecimals + 1, "0");
-    const bInt = bumpedStr.slice(0, bumpedStr.length - outDecimals);
-    const bFrac = bumpedStr.slice(bumpedStr.length - outDecimals);
-    return `${isNeg ? "-" : ""}${bInt}.${bFrac}`;
+export function applyDomesticSilverMultiplier(
+  rawInrPerGram: number | null | undefined,
+  multiplierDecimal: string,
+  outDecimals = 4
+): number | null {
+  return applyDomesticMultiplier(rawInrPerGram, multiplierDecimal, outDecimals);
+}
+
+function asPositiveNumberOrNull(v: unknown): number | null {
+  if (v == null) return null;
+  const n = Number(v);
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+/**
+ * Enriches a raw GoldAPI Silver D1 snapshot record at API serialization time.
+ *
+ * Guarantees:
+ * - Never mutates the input record.
+ * - Rejects non-INR currency or non-gram/raw-troy-oz/USD unit_basis.
+ * - Never applies the multiplier twice (idempotent guard on `domestic_adjustment_applied`).
+ * - Clearly separates `international_spot`, `india_domestic_reference`, and `pricing_config`
+ *   using the exact same response shape as Gold.
+ * - Respects `config.effectiveDate` and flags pre-effective-date domestic figures as modelled.
+ */
+export function enrichSilverRateRecordWithDomesticPricing<T extends Record<string, unknown>>(
+  row: T,
+  config: DomesticSilverPricingConfig,
+  options: EnrichSilverOptions
+): T & Record<string, unknown> {
+  if (row.domestic_adjustment_applied === true) {
+    return { ...row };
   }
-  return `${isNeg ? "-" : ""}${intPart.toString()}.${kept}`;
+
+  const metalType = String(row.metal_type ?? "").toUpperCase();
+  const capturedMs = Number(row.captured_timestamp_ms ?? 0);
+  const capturedAtIst = formatIstTimestampLabel(capturedMs);
+  if (metalType !== "SILVER") {
+    return { ...row, captured_at_ist: capturedAtIst };
+  }
+
+  const currency = String(row.currency ?? "").trim().toUpperCase();
+  if (currency !== "INR") {
+    throw new Error(`Refusing to apply domestic silver pricing to non-INR currency: "${currency || "missing"}".`);
+  }
+
+  const unitBasis = row.unit_basis;
+  if (!isValidatedPerGramInrUnit(unitBasis)) {
+    throw new Error(
+      `Refusing to apply domestic silver pricing without validated INR-per-gram unit_basis (got "${String(unitBasis ?? "")}").`
+    );
+  }
+
+  const rateDate = String(row.rate_date ?? row.snapshot_date_ist ?? "").trim();
+  const isModelledHistorical = Boolean(rateDate && isValidIsoDate(rateDate) && rateDate < config.effectiveDate);
+  const domesticBasis: Exclude<PricingBasis, "INTERNATIONAL_SPOT_INR_UNCHANGED"> = isModelledHistorical
+    ? "MODELLED_HISTORICAL_DOMESTIC_REFERENCE"
+    : "ACTUAL_CONFIGURED_DOMESTIC_REFERENCE";
+
+  const pricePerUnit = row.price_per_unit as Record<string, unknown> | undefined;
+  const spot999 =
+    asPositiveNumberOrNull(row.price_gram_999) ??
+    asPositiveNumberOrNull(pricePerUnit?.gram) ??
+    asPositiveNumberOrNull(row.price_gram_24k);
+
+  const internationalSpot: SilverRatePerGramSet = {
+    price_gram_24k: null,
+    price_gram_22k: null,
+    price_gram_20k: null,
+    price_gram_18k: null,
+    price_gram_14k: null,
+    price_gram_999: spot999,
+    currency: "INR",
+    unit: "INR_PER_GRAM"
+  };
+
+  const dom999 = applyDomesticSilverMultiplier(spot999, config.combinedMultiplierDecimal, 4);
+  const display999 = roundCurrency2dp(dom999);
+
+  const indiaDomesticReference: SilverDomesticReferenceSet = {
+    price_gram_24k: null,
+    price_gram_22k: null,
+    price_gram_20k: null,
+    price_gram_18k: null,
+    price_gram_14k: null,
+    price_gram_999: dom999,
+    display_price_gram_24k: null,
+    display_price_gram_22k: null,
+    display_price_gram_20k: null,
+    display_price_gram_18k: null,
+    display_price_gram_14k: null,
+    display_price_gram_999: display999,
+    currency: "INR",
+    unit: "INR_PER_GRAM",
+    pricing_basis: domesticBasis,
+    is_modelled_historical: isModelledHistorical,
+    ...(isModelledHistorical
+      ? { note: "Modelled using current pricing config; not an actual historical domestic quotation." }
+      : {})
+  };
+
+  const pricingConfig: PricingConfigSummary = {
+    version: config.version,
+    effective_date: config.effectiveDate,
+    bcd_rate_percent: config.bcdRatePercent,
+    aidc_rate_percent: config.aidcRatePercent,
+    domestic_market_adjustment_percent: config.domesticMarketAdjustmentPercent,
+    market_adjustment_note: "Market-calibration adjustment, separate from government taxes (BCD/AIDC).",
+    combined_multiplier: config.combinedMultiplier,
+    formula_basis: "ADDITIVE_CUSTOMS_DUTY_BASE_TIMES_MARKET_ADJUSTMENT",
+    pricing_basis: options.mode === "latest" || !isModelledHistorical ? domesticBasis : "INTERNATIONAL_SPOT_INR_UNCHANGED",
+    is_modelled_historical: isModelledHistorical
+  };
+
+  const exposeDomesticAtTopLevel = options.mode === "latest" || !isModelledHistorical;
+
+  return {
+    ...row,
+    currency: "INR",
+    price_gram_24k: null,
+    price_gram_22k: null,
+    price_gram_20k: null,
+    price_gram_18k: null,
+    price_gram_14k: null,
+    price_gram_999: exposeDomesticAtTopLevel ? dom999 : spot999,
+    captured_at_ist: capturedAtIst,
+    domestic_adjustment_applied: exposeDomesticAtTopLevel,
+    pricing_basis: exposeDomesticAtTopLevel ? domesticBasis : ("INTERNATIONAL_SPOT_INR_UNCHANGED" as PricingBasis),
+    is_modelled_historical: isModelledHistorical,
+    international_spot: internationalSpot,
+    india_domestic_reference: indiaDomesticReference,
+    pricing_config: pricingConfig
+  };
 }
 
 function formatIndianNumber(absVal2dp: string): string {
@@ -125,103 +257,6 @@ function formatIndianNumber(absVal2dp: string): string {
     .reverse()
     .join("") ?? rest;
   return `${grouped},${lastThree}.${decStr}`;
-}
-
-/**
- * Converts a validated IBJA Silver 999 INR-per-kg rate to INR-per-gram using exact BigInt math.
- * Example: 147800 -> 147.80
- * Strictly independent of Gold BCD/AIDC/1.23% multiplier, GST, making charges, or premiums.
- */
-export function convertIbjaSilverKgToGram(
-  ratePerKgInr: number | null | undefined,
-  outDecimals = 4
-): number | null {
-  if (ratePerKgInr == null || !Number.isFinite(ratePerKgInr) || ratePerKgInr <= 0) {
-    return null;
-  }
-  const normalized = ratePerKgInr.toFixed(6).replace(/\.?0+$/, "");
-  const scaledKg = parsePositiveDecimalToScaled(normalized, 6);
-  if (scaledKg === null || scaledKg <= 0n) return null;
-  // Divide by 1000 == shift decimal left by 3 (scale 6 -> scale 9)
-  return Number(formatScaledFixed(scaledKg, 9, outDecimals));
-}
-
-export function normalizeIbjaSilverRecord(raw: IbjaSilverRawRecord): IbjaSilverDomesticSnapshot | null {
-  const currency = String(raw.currency ?? "").trim().toUpperCase();
-  if (currency !== "INR") return null;
-
-  const businessDate = String(raw.business_date ?? "").trim();
-  if (!isValidIsoDate(businessDate)) return null;
-
-  const sessionUpper = String(raw.session ?? "").trim().toUpperCase();
-  if (sessionUpper !== "AM" && sessionUpper !== "PM") return null;
-  const session: IbjaSession = sessionUpper;
-
-  const ratePerKg = Number(raw.rate_per_kg_inr);
-  if (!Number.isFinite(ratePerKg) || ratePerKg <= 0) return null;
-
-  const ratePerGram = convertIbjaSilverKgToGram(ratePerKg, 4);
-  const displayPerGram = convertIbjaSilverKgToGram(ratePerKg, 2);
-  if (ratePerGram === null || displayPerGram === null) return null;
-
-  return {
-    metal_type: "SILVER",
-    business_date: businessDate,
-    snapshot_date_ist: businessDate,
-    rate_date: businessDate,
-    session,
-    currency: "INR",
-    purity: "999",
-    rate_per_kg_inr: ratePerKg,
-    rate_per_gram_999: ratePerGram,
-    display_rate_per_gram_999: displayPerGram,
-    unit_basis: "INR_PER_GRAM_FROM_IBJA_KG",
-    pricing_basis: IBJA_SILVER_PRICING_BASIS,
-    source: String(raw.source || "ibja_authorized_api"),
-    captured_timestamp_ms: Number(raw.captured_timestamp_ms ?? 0),
-    domestic_adjustment_applied: true,
-    gold_multiplier_applied: false
-  };
-}
-
-/**
- * Selects the latest valid IBJA Silver 999 snapshot preferring PM over AM on the latest business day.
- * Falls back to AM only when PM is unavailable for that business day.
- */
-export function selectPreferredIbjaSession(
-  records: IbjaSilverDomesticSnapshot[]
-): IbjaSilverDomesticSnapshot | null {
-  if (records.length === 0) return null;
-  const valid = records.filter((r) => isValidIsoDate(r.business_date) && r.rate_per_gram_999 > 0);
-  if (valid.length === 0) return null;
-  valid.sort((a, b) => {
-    const dateCmp = b.business_date.localeCompare(a.business_date);
-    if (dateCmp !== 0) return dateCmp;
-    // Prefer PM over AM on the same business date
-    if (a.session === b.session) return 0;
-    return a.session === "PM" ? -1 : 1;
-  });
-  return valid[0];
-}
-
-/**
- * Finds the latest previous business-day IBJA Silver 999 snapshot matching the EXACT same session
- * (PM-to-PM or AM-to-AM). Naturally handles weekends and holidays. Never mixes AM and PM.
- */
-export function findPreviousSameSessionIbjaSnapshot(
-  records: IbjaSilverDomesticSnapshot[],
-  current: IbjaSilverDomesticSnapshot
-): IbjaSilverDomesticSnapshot | null {
-  const candidates = records.filter(
-    (r) =>
-      r.business_date < current.business_date &&
-      r.session === current.session &&
-      r.pricing_basis === current.pricing_basis &&
-      r.rate_per_gram_999 > 0
-  );
-  if (candidates.length === 0) return null;
-  candidates.sort((a, b) => b.business_date.localeCompare(a.business_date));
-  return candidates[0];
 }
 
 /**
@@ -248,9 +283,9 @@ export function formatDailyMovementText(deltaPerGram2dp: number): {
 
 /**
  * Computes daily domestic price movement strictly enforcing:
- * - Same metal_type and purity
+ * - Same metal_type and purity ("24K" for Gold, "999" for Silver)
  * - Same domestic pricing_basis (never compares international spot vs domestic, or actual vs modelled)
- * - Same session (PM-to-PM, AM-to-AM, or DAILY_10AM_IST-to-DAILY_10AM_IST — never mixes sessions)
+ * - Same session (DAILY_10AM_IST)
  * - Strictly earlier business date (handles weekends/holidays automatically)
  * - Rejects missing, invalid (<= 0, NaN, Infinity), or stale values
  */
@@ -274,7 +309,7 @@ export function computeDailyPriceMovement(
   if (!Number.isFinite(curRate) || !Number.isFinite(prevRate)) return null;
   if (curRate <= 0 || prevRate <= 0) return null;
 
-  // Compare at 2dp retail domestic precision (matching displayed values) to avoid ₹0.01 rounding mismatches
+  // Compare at 2dp domestic reference precision (matching displayed values) to avoid ₹0.01 rounding mismatches
   const curCents = Math.round(curRate * 100);
   const prevCents = Math.round(prevRate * 100);
   const diffCents = curCents - prevCents;

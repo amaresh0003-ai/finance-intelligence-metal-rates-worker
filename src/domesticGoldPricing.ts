@@ -6,7 +6,7 @@ import { isValidIsoDate } from "./dateChunks.ts";
  * IMPORTANT:
  * - Raw GoldAPI international INR-per-gram spot prices are ALWAYS stored untouched in D1.
  * - Adjustments are applied strictly at API response serialization time — never to stored raw
- *   D1 rows, never to Silver, and never twice.
+ *   D1 rows and never twice.
  * - Calculation uses exact BigInt fixed-point decimal arithmetic (zero IEEE-754 rounding drift).
  *
  * FORMULA NOTE (additive customs duty base + separate market-calibration adjustment):
@@ -36,7 +36,7 @@ export interface DomesticGoldPricingEnv {
   GOLD_PRICING_EFFECTIVE_DATE?: string;
 }
 
-export interface DomesticGoldPricingConfig {
+export interface DomesticPricingConfig {
   bcdRatePercent: number;
   aidcRatePercent: number;
   domesticMarketAdjustmentPercent: number;
@@ -49,9 +49,19 @@ export interface DomesticGoldPricingConfig {
   effectiveDate: string; // YYYY-MM-DD (IST)
 }
 
-export type ConfigValidationResult =
-  | { ok: true; config: DomesticGoldPricingConfig }
-  | { ok: false; error: { code: "MISSING_GOLD_PRICING_CONFIG" | "INVALID_GOLD_PRICING_CONFIG"; message: string } };
+export type DomesticGoldPricingConfig = DomesticPricingConfig;
+
+export type ConfigValidationResult<M extends "GOLD" | "SILVER" = "GOLD"> =
+  | { ok: true; config: DomesticPricingConfig }
+  | {
+      ok: false;
+      error: {
+        code: M extends "GOLD"
+          ? "MISSING_GOLD_PRICING_CONFIG" | "INVALID_GOLD_PRICING_CONFIG"
+          : "MISSING_SILVER_PRICING_CONFIG" | "INVALID_SILVER_PRICING_CONFIG";
+        message: string;
+      };
+    };
 
 export interface GoldRatePerGramSet {
   price_gram_24k: number | null;
@@ -192,64 +202,76 @@ function parsePercentParam(
 }
 
 /**
- * Strictly validates domestic gold pricing environment variables.
+ * Strictly validates domestic pricing environment variables for GOLD or SILVER.
  * Fails closed on missing, blank, non-numeric, negative, NaN, Infinity, or out-of-range values.
  */
-export function parseAndValidateDomesticGoldPricingConfig(
-  env: DomesticGoldPricingEnv
-): ConfigValidationResult {
-  const bcd = parsePercentParam(env.GOLD_BCD_RATE_PERCENT, "GOLD_BCD_RATE_PERCENT");
+export function parseAndValidateDomesticPricingConfig<M extends "GOLD" | "SILVER">(
+  metal: M,
+  raw: {
+    bcdRatePercent?: string;
+    aidcRatePercent?: string;
+    domesticMarketAdjustmentPercent?: string;
+    configVersion?: string;
+    effectiveDate?: string;
+  }
+): ConfigValidationResult<M> {
+  const missingCode = (metal === "GOLD" ? "MISSING_GOLD_PRICING_CONFIG" : "MISSING_SILVER_PRICING_CONFIG") as
+    M extends "GOLD" ? "MISSING_GOLD_PRICING_CONFIG" : "MISSING_SILVER_PRICING_CONFIG";
+  const invalidCode = (metal === "GOLD" ? "INVALID_GOLD_PRICING_CONFIG" : "INVALID_SILVER_PRICING_CONFIG") as
+    M extends "GOLD" ? "INVALID_GOLD_PRICING_CONFIG" : "INVALID_SILVER_PRICING_CONFIG";
+
+  const bcd = parsePercentParam(raw.bcdRatePercent, `${metal}_BCD_RATE_PERCENT`);
   if (!bcd.ok) {
     return {
       ok: false,
       error: {
-        code: bcd.missing ? "MISSING_GOLD_PRICING_CONFIG" : "INVALID_GOLD_PRICING_CONFIG",
+        code: bcd.missing ? missingCode : invalidCode,
         message: bcd.message
       }
     };
   }
-  const aidc = parsePercentParam(env.GOLD_AIDC_RATE_PERCENT, "GOLD_AIDC_RATE_PERCENT");
+  const aidc = parsePercentParam(raw.aidcRatePercent, `${metal}_AIDC_RATE_PERCENT`);
   if (!aidc.ok) {
     return {
       ok: false,
       error: {
-        code: aidc.missing ? "MISSING_GOLD_PRICING_CONFIG" : "INVALID_GOLD_PRICING_CONFIG",
+        code: aidc.missing ? missingCode : invalidCode,
         message: aidc.message
       }
     };
   }
   const market = parsePercentParam(
-    env.GOLD_DOMESTIC_MARKET_ADJUSTMENT_PERCENT,
-    "GOLD_DOMESTIC_MARKET_ADJUSTMENT_PERCENT"
+    raw.domesticMarketAdjustmentPercent,
+    `${metal}_DOMESTIC_MARKET_ADJUSTMENT_PERCENT`
   );
   if (!market.ok) {
     return {
       ok: false,
       error: {
-        code: market.missing ? "MISSING_GOLD_PRICING_CONFIG" : "INVALID_GOLD_PRICING_CONFIG",
+        code: market.missing ? missingCode : invalidCode,
         message: market.message
       }
     };
   }
 
-  const version = (env.GOLD_PRICING_CONFIG_VERSION ?? "").trim();
+  const version = (raw.configVersion ?? "").trim();
   if (!version) {
     return {
       ok: false,
       error: {
-        code: env.GOLD_PRICING_CONFIG_VERSION === undefined ? "MISSING_GOLD_PRICING_CONFIG" : "INVALID_GOLD_PRICING_CONFIG",
-        message: "Missing or empty Worker variable GOLD_PRICING_CONFIG_VERSION."
+        code: raw.configVersion === undefined ? missingCode : invalidCode,
+        message: `Missing or empty Worker variable ${metal}_PRICING_CONFIG_VERSION.`
       }
     };
   }
 
-  const effectiveDate = (env.GOLD_PRICING_EFFECTIVE_DATE ?? "").trim();
+  const effectiveDate = (raw.effectiveDate ?? "").trim();
   if (!effectiveDate || !isValidIsoDate(effectiveDate)) {
     return {
       ok: false,
       error: {
-        code: env.GOLD_PRICING_EFFECTIVE_DATE === undefined ? "MISSING_GOLD_PRICING_CONFIG" : "INVALID_GOLD_PRICING_CONFIG",
-        message: `Invalid GOLD_PRICING_EFFECTIVE_DATE="${effectiveDate}": expected YYYY-MM-DD.`
+        code: raw.effectiveDate === undefined ? missingCode : invalidCode,
+        message: `Invalid ${metal}_PRICING_EFFECTIVE_DATE="${effectiveDate}": expected YYYY-MM-DD.`
       }
     };
   }
@@ -277,11 +299,23 @@ export function parseAndValidateDomesticGoldPricingConfig(
   };
 }
 
+export function parseAndValidateDomesticGoldPricingConfig(
+  env: DomesticGoldPricingEnv
+): ConfigValidationResult<"GOLD"> {
+  return parseAndValidateDomesticPricingConfig("GOLD", {
+    bcdRatePercent: env.GOLD_BCD_RATE_PERCENT,
+    aidcRatePercent: env.GOLD_AIDC_RATE_PERCENT,
+    domesticMarketAdjustmentPercent: env.GOLD_DOMESTIC_MARKET_ADJUSTMENT_PERCENT,
+    configVersion: env.GOLD_PRICING_CONFIG_VERSION,
+    effectiveDate: env.GOLD_PRICING_EFFECTIVE_DATE
+  });
+}
+
 /**
  * Multiplies a validated INR-per-gram spot value by the exact decimal combined multiplier.
  * Uses BigInt arithmetic with HALF_UP rounding to preserve decimal precision.
  */
-export function applyDomesticGoldMultiplier(
+export function applyDomesticMultiplier(
   rawInrPerGram: number | null | undefined,
   multiplierDecimal: string,
   outDecimals = 4
@@ -298,6 +332,14 @@ export function applyDomesticGoldMultiplier(
   // Product scale = 8 + 12 = 20 decimals
   const product = valScaled * multScaled;
   return Number(formatScaled(product, 20, outDecimals));
+}
+
+export function applyDomesticGoldMultiplier(
+  rawInrPerGram: number | null | undefined,
+  multiplierDecimal: string,
+  outDecimals = 4
+): number | null {
+  return applyDomesticMultiplier(rawInrPerGram, multiplierDecimal, outDecimals);
 }
 
 export function roundCurrency2dp(value: number | null | undefined): number | null {
@@ -325,7 +367,7 @@ export function formatIstTimestampLabel(epochMs: number | null | undefined): str
   return `${y}-${m}-${d} ${hh}:${mm}:${ss} IST`;
 }
 
-function isValidatedPerGramInrUnit(unitBasis: unknown): boolean {
+export function isValidatedPerGramInrUnit(unitBasis: unknown): boolean {
   if (typeof unitBasis !== "string") return false;
   const upper = unitBasis.trim().toUpperCase();
   if (upper === "" || upper.includes("TROY_OZ_RAW") || upper.includes("USD")) {
