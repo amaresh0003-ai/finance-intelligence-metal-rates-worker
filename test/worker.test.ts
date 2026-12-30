@@ -33,13 +33,10 @@ import {
   roundCurrency2dp
 } from "../src/domesticGoldPricing.ts";
 import {
-  IBJA_SILVER_PRICING_BASIS,
-  IBJA_SILVER_UNAVAILABLE_STATUS,
+  applyDomesticSilverMultiplier,
   computeDailyPriceMovement,
-  convertIbjaSilverKgToGram,
-  findPreviousSameSessionIbjaSnapshot,
-  normalizeIbjaSilverRecord,
-  selectPreferredIbjaSession
+  enrichSilverRateRecordWithDomesticPricing,
+  parseAndValidateDomesticSilverPricingConfig
 } from "../src/domesticSilverPricing.ts";
 
 /**
@@ -48,8 +45,6 @@ import {
 class MockD1Database {
   dailyRates: Array<Record<string, unknown>> = [];
   historicalRates: Array<Record<string, unknown>> = [];
-  ibjaSilverRates: Array<Record<string, unknown>> = [];
-  simulateMissingIbjaTable = false;
   progressRows: Array<Record<string, unknown>> = [];
   quotaRows: Array<{ year_month_ist: string; requests_made: number; last_request_ms: number }> = [];
 
@@ -155,6 +150,13 @@ class MockD1Database {
             .sort((a, b2) => String(b2.snapshot_date_ist).localeCompare(String(a.snapshot_date_ist)));
           return { results: sorted.slice(0, 1) as T[] };
         }
+        if (normalizedSql.startsWith("SELECT * FROM daily_metal_rates WHERE metal_type = 'SILVER' AND snapshot_date_ist < ?")) {
+          const dt = String(b[0]);
+          const sorted = db.dailyRates
+            .filter((r) => r.metal_type === "SILVER" && String(r.snapshot_date_ist) < dt)
+            .sort((a, b2) => String(b2.snapshot_date_ist).localeCompare(String(a.snapshot_date_ist)));
+          return { results: sorted.slice(0, 1) as T[] };
+        }
         if (normalizedSql.startsWith("SELECT * FROM historical_daily_rates WHERE metal_type = ? AND currency = 'INR' AND rate_date < ?")) {
           const [mt, dt] = [String(b[0]), String(b[1])];
           const sorted = db.historicalRates
@@ -167,15 +169,6 @@ class MockD1Database {
         }
         if (normalizedSql.includes("FROM daily_metal_rates GROUP BY metal_type")) {
           return { results: aggregateCoverage(db.dailyRates, "snapshot_date_ist") as T[] };
-        }
-        if (normalizedSql.startsWith("SELECT * FROM ibja_silver_daily_rates")) {
-          if (db.simulateMissingIbjaTable) {
-            throw new Error("no such table: ibja_silver_daily_rates");
-          }
-          const sorted = [...db.ibjaSilverRates].sort((a, b2) =>
-            String(b2.business_date).localeCompare(String(a.business_date))
-          );
-          return { results: sorted.slice(0, 30) as T[] };
         }
         throw new Error(`Unsupported query in MockD1Database.all: ${normalizedSql}`);
       },
@@ -336,6 +329,11 @@ function makeEnv(db: MockD1Database, overrides: Partial<WorkerEnv> = {}): Worker
     GOLD_DOMESTIC_MARKET_ADJUSTMENT_PERCENT: "1.23",
     GOLD_PRICING_CONFIG_VERSION: "in-gold-2026-12-28-v1",
     GOLD_PRICING_EFFECTIVE_DATE: "2026-12-28",
+    SILVER_BCD_RATE_PERCENT: "10",
+    SILVER_AIDC_RATE_PERCENT: "5",
+    SILVER_DOMESTIC_MARKET_ADJUSTMENT_PERCENT: "1.23",
+    SILVER_PRICING_CONFIG_VERSION: "in-silver-2026-12-30-v1",
+    SILVER_PRICING_EFFECTIVE_DATE: "2026-12-30",
     ...overrides
   };
 }
@@ -1201,11 +1199,12 @@ test("Worker validates domestic gold pricing config, applies config updates dyna
   const nanEnv = makeEnv(db, { GOLD_AIDC_RATE_PERCENT: "NaN" });
   assert.equal(parseAndValidateDomesticGoldPricingConfig(nanEnv).ok, false);
 
-  // 2) /rates/latest returns domestic gold reference + untouched silver + raw spot preserved
+  // 2) /rates/latest returns domestic gold reference + domestic silver reference (modelled before SILVER_PRICING_EFFECTIVE_DATE) + raw spot preserved
   const latestResp = await handleRequest(new Request("https://worker.example/rates/latest"), baseEnv, dec28);
   assert.equal(latestResp.status, 200);
   const latestJson = (await latestResp.json()) as {
     goldPricingConfigVersion: string;
+    silverPricingConfigVersion: string;
     gold: {
       price_gram_24k: number;
       domestic_adjustment_applied: boolean;
@@ -1214,37 +1213,63 @@ test("Worker validates domestic gold pricing config, applies config updates dyna
       india_domestic_reference: { display_price_gram_24k: number };
       pricing_config: { combined_multiplier: number; bcd_rate_percent: number; aidc_rate_percent: number; domestic_market_adjustment_percent: number };
     };
-    silver: { price_gram_999: number; domestic_adjustment_applied: boolean; pricing_basis: string };
+    silver: {
+      price_gram_999: number;
+      domestic_adjustment_applied: boolean;
+      pricing_basis: string;
+      is_modelled_historical: boolean;
+      international_spot: { price_gram_999: number };
+      india_domestic_reference: { price_gram_999: number; display_price_gram_999: number };
+      pricing_config: { combined_multiplier: number };
+    };
   };
   assert.equal(latestJson.goldPricingConfigVersion, "in-gold-2026-12-28-v1");
+  assert.equal(latestJson.silverPricingConfigVersion, "in-silver-2026-12-30-v1");
   assert.equal(latestJson.gold.price_gram_24k, 12595.5055);
   assert.equal(latestJson.gold.international_spot.price_gram_24k, 10819.5332);
   assert.equal(latestJson.gold.india_domestic_reference.display_price_gram_24k, 12595.51);
   assert.equal(latestJson.gold.pricing_config.combined_multiplier, 1.164145);
   assert.equal(latestJson.gold.domestic_adjustment_applied, true);
-  assert.equal(latestJson.silver.price_gram_999, 101.25);
-  assert.equal(latestJson.silver.domestic_adjustment_applied, false);
-  assert.equal(latestJson.silver.pricing_basis, "INTERNATIONAL_SPOT_INR_UNCHANGED");
+  // 101.25 * 1.164145 = 117.86968125 -> 117.8697, display 117.87
+  assert.equal(latestJson.silver.price_gram_999, 117.8697);
+  assert.equal(latestJson.silver.international_spot.price_gram_999, 101.25);
+  assert.equal(latestJson.silver.india_domestic_reference.display_price_gram_999, 117.87);
+  assert.equal(latestJson.silver.pricing_config.combined_multiplier, 1.164145);
+  assert.equal(latestJson.silver.domestic_adjustment_applied, true);
+  assert.equal(latestJson.silver.is_modelled_historical, true);
+  assert.equal(latestJson.silver.pricing_basis, "MODELLED_HISTORICAL_DOMESTIC_REFERENCE");
+  assert.equal(JSON.stringify(latestJson).toLowerCase().includes("ibja"), false);
 
   // 3) Updated config takes effect immediately on API response without modifying D1 raw rows
   const customEnv = makeEnv(db, {
     GOLD_BCD_RATE_PERCENT: "6",
     GOLD_AIDC_RATE_PERCENT: "0",
     GOLD_DOMESTIC_MARKET_ADJUSTMENT_PERCENT: "1",
-    GOLD_PRICING_CONFIG_VERSION: "in-gold-custom-v2"
+    GOLD_PRICING_CONFIG_VERSION: "in-gold-custom-v2",
+    SILVER_BCD_RATE_PERCENT: "8",
+    SILVER_AIDC_RATE_PERCENT: "2",
+    SILVER_DOMESTIC_MARKET_ADJUSTMENT_PERCENT: "0.5",
+    SILVER_PRICING_CONFIG_VERSION: "in-silver-custom-v2"
   });
   const customResp = await handleRequest(new Request("https://worker.example/rates/latest"), customEnv, dec28);
   assert.equal(customResp.status, 200);
   const customJson = (await customResp.json()) as {
     goldPricingConfigVersion: string;
+    silverPricingConfigVersion: string;
     gold: { price_gram_24k: number; pricing_config: { combined_multiplier: number } };
+    silver: { price_gram_999: number; pricing_config: { combined_multiplier: number } };
   };
-  // (1 + 0.06 + 0) * 1.01 = 1.0706
+  // Gold: (1 + 0.06 + 0) * 1.01 = 1.0706
   assert.equal(customJson.goldPricingConfigVersion, "in-gold-custom-v2");
   assert.equal(customJson.gold.pricing_config.combined_multiplier, 1.0706);
   assert.equal(customJson.gold.price_gram_24k, applyDomesticGoldMultiplier(10819.5332, "1.0706", 4));
-  // D1 raw row remains untouched
+  // Silver (independent config): (1 + 0.08 + 0.02) * 1.005 = 1.1055
+  assert.equal(customJson.silverPricingConfigVersion, "in-silver-custom-v2");
+  assert.equal(customJson.silver.pricing_config.combined_multiplier, 1.1055);
+  assert.equal(customJson.silver.price_gram_999, applyDomesticSilverMultiplier(101.25, "1.1055", 4));
+  // D1 raw rows remain untouched
   assert.equal(db.dailyRates.find((r) => r.metal_type === "GOLD")?.price_gram_24k, 10819.5332);
+  assert.equal(db.dailyRates.find((r) => r.metal_type === "SILVER")?.price_gram_999, 101.25);
 
   // 4) /rates/history respects effective_date: 2026-12-20 stays raw at top level & flags modelled reference; 2026-12-28 uses domestic reference
   const histResp = await handleRequest(
@@ -1275,229 +1300,230 @@ test("Worker validates domestic gold pricing config, applies config updates dyna
   assert.equal(postRow.price_gram_24k, 12595.5055);
   assert.equal(postRow.domestic_adjustment_applied, true);
   assert.equal(postRow.pricing_basis, "ACTUAL_CONFIGURED_DOMESTIC_REFERENCE");
+  assert.equal(JSON.stringify(histJson).toLowerCase().includes("ibja"), false);
 });
 
-test("IBJA Silver 999 converts INR/kg to INR/g cleanly without Gold multiplier, prefers PM over AM, and enforces strict same-session comparisons", () => {
-  // Exact conversion: ₹147,800/kg -> ₹147.80/g, zero Gold multiplier applied
-  assert.equal(convertIbjaSilverKgToGram(147800, 4), 147.8);
-  assert.equal(convertIbjaSilverKgToGram(147800, 2), 147.8);
-  assert.equal(convertIbjaSilverKgToGram(0, 4), null);
-  assert.equal(convertIbjaSilverKgToGram(-1000, 4), null);
-  assert.equal(convertIbjaSilverKgToGram(Number.NaN, 4), null);
+test("GoldAPI Silver domestic pricing matches 30-Dec-2026 formula, validates independent config, enforces idempotency, and rejects non-INR/raw-oz", () => {
+  const db = new MockD1Database();
+  const baseEnv = makeEnv(db);
+  const silverCfgRes = parseAndValidateDomesticSilverPricingConfig(baseEnv);
+  assert.equal(silverCfgRes.ok, true);
+  if (!silverCfgRes.ok) return;
 
-  const friAm = normalizeIbjaSilverRecord({
-    business_date: "2026-12-25",
-    session: "AM",
-    rate_per_kg_inr: 145000,
-    currency: "INR"
-  })!;
-  const friPm = normalizeIbjaSilverRecord({
-    business_date: "2026-12-25",
-    session: "PM",
-    rate_per_kg_inr: 146800,
-    currency: "INR"
-  })!;
-  const monAm = normalizeIbjaSilverRecord({
-    business_date: "2026-12-28",
-    session: "AM",
-    rate_per_kg_inr: 147500,
-    currency: "INR"
-  })!;
-  const monPm = normalizeIbjaSilverRecord({
-    business_date: "2026-12-28",
-    session: "PM",
-    rate_per_kg_inr: 147800,
-    currency: "INR"
-  })!;
+  // Missing / negative / NaN independent Silver config fails closed
+  assert.equal(parseAndValidateDomesticSilverPricingConfig(makeEnv(db, { SILVER_BCD_RATE_PERCENT: undefined })).ok, false);
+  assert.equal(parseAndValidateDomesticSilverPricingConfig(makeEnv(db, { SILVER_AIDC_RATE_PERCENT: "-1" })).ok, false);
+  assert.equal(parseAndValidateDomesticSilverPricingConfig(makeEnv(db, { SILVER_DOMESTIC_MARKET_ADJUSTMENT_PERCENT: "NaN" })).ok, false);
 
-  assert.equal(monPm.rate_per_gram_999, 147.8);
-  assert.equal(monPm.gold_multiplier_applied, false);
-  assert.equal(monPm.pricing_basis, IBJA_SILVER_PRICING_BASIS);
+  // Verified 30-Dec-2026 Gold & Silver calculations (exact 1.164145 multiplier)
+  const goldDom = applyDomesticGoldMultiplier(10687.937, "1.164145", 4);
+  const silverDom = applyDomesticSilverMultiplier(123.7032, "1.164145", 4);
+  assert.equal(goldDom, 12442.3084);
+  assert.equal(roundCurrency2dp(goldDom), 12442.31);
+  assert.equal(silverDom, 144.0085);
+  assert.equal(roundCurrency2dp(silverDom), 144.01);
 
-  // Reject non-INR currency
-  assert.equal(
-    normalizeIbjaSilverRecord({ business_date: "2026-12-28", session: "PM", rate_per_kg_inr: 147800, currency: "USD" as "INR" }),
-    null
+  // Enriching with price_per_unit.gram fallback when price_gram_999 is missing
+  const enrichedSilver = enrichSilverRateRecordWithDomesticPricing(
+    {
+      metal_type: "SILVER",
+      snapshot_date_ist: "2026-12-30",
+      currency: "INR",
+      unit_basis: "INR_PER_GRAM_PROVIDER",
+      price_per_unit: { gram: 123.7032 },
+      captured_timestamp_ms: 1798605000000
+    },
+    silverCfgRes.config,
+    { mode: "latest" }
+  );
+  assert.equal(enrichedSilver.price_gram_999, 144.0085);
+  assert.equal(enrichedSilver.domestic_adjustment_applied, true);
+  assert.equal(enrichedSilver.pricing_basis, "ACTUAL_CONFIGURED_DOMESTIC_REFERENCE");
+  const domRef = enrichedSilver.india_domestic_reference as { price_gram_999: number; display_price_gram_999: number };
+  assert.equal(domRef.price_gram_999, 144.0085);
+  assert.equal(domRef.display_price_gram_999, 144.01);
+
+  // Idempotency guard: calling twice never applies multiplier twice
+  const reEnriched = enrichSilverRateRecordWithDomesticPricing(enrichedSilver, silverCfgRes.config, { mode: "latest" });
+  assert.equal(reEnriched.price_gram_999, 144.0085);
+
+  // Reject non-INR currency and raw troy-ounce units
+  assert.throws(() =>
+    enrichSilverRateRecordWithDomesticPricing(
+      { metal_type: "SILVER", snapshot_date_ist: "2026-12-30", currency: "USD", unit_basis: "INR_PER_GRAM_PROVIDER", price_gram_999: 1.5 },
+      silverCfgRes.config,
+      { mode: "latest" }
+    )
+  );
+  assert.throws(() =>
+    enrichSilverRateRecordWithDomesticPricing(
+      { metal_type: "SILVER", snapshot_date_ist: "2026-12-30", currency: "INR", unit_basis: "TROY_OZ_RAW", price_gram_999: 3847.6 },
+      silverCfgRes.config,
+      { mode: "latest" }
+    )
   );
 
-  // Prefer PM when both AM & PM exist
-  assert.equal(selectPreferredIbjaSession([friAm, friPm, monAm, monPm])?.session, "PM");
-  assert.equal(selectPreferredIbjaSession([friAm, friPm, monAm])?.session, "AM");
-  assert.equal(selectPreferredIbjaSession([friAm, friPm, monAm])?.business_date, "2026-12-28");
-
-  // Weekend/holiday previous business-day comparison: Mon PM vs Fri PM = +₹1.00 ▲
-  const prevForMonPm = findPreviousSameSessionIbjaSnapshot([friAm, friPm, monAm, monPm], monPm);
-  assert.equal(prevForMonPm?.business_date, "2026-12-25");
-  assert.equal(prevForMonPm?.session, "PM");
-  const monPmMove = computeDailyPriceMovement(
-    { metal_type: "SILVER", purity: "999", rate_date: monPm.business_date, session: "PM", pricing_basis: IBJA_SILVER_PRICING_BASIS, rate_per_gram: monPm.rate_per_gram_999 },
-    { metal_type: "SILVER", purity: "999", rate_date: prevForMonPm!.business_date, session: "PM", pricing_basis: IBJA_SILVER_PRICING_BASIS, rate_per_gram: prevForMonPm!.rate_per_gram_999 }
+  // Daily movement unit checks (UP, DOWN with Unicode minus \u2212, UNCHANGED, reject mixed basis/stale)
+  const silverUp = computeDailyPriceMovement(
+    { metal_type: "SILVER", purity: "999", rate_date: "2026-12-31", session: "DAILY_10AM_IST", pricing_basis: "ACTUAL_CONFIGURED_DOMESTIC_REFERENCE", rate_per_gram: 145.51 },
+    { metal_type: "SILVER", purity: "999", rate_date: "2026-12-30", session: "DAILY_10AM_IST", pricing_basis: "ACTUAL_CONFIGURED_DOMESTIC_REFERENCE", rate_per_gram: 144.01 }
   );
-  assert.ok(monPmMove);
-  assert.equal(monPmMove.direction, "UP");
-  assert.equal(monPmMove.change_amount, 1);
-  assert.equal(monPmMove.formatted_change, "+₹1.00 ▲");
+  assert.equal(silverUp?.direction, "UP");
+  assert.equal(silverUp?.formatted_change, "+₹1.50 ▲");
 
-  // AM-to-AM fallback when PM unavailable on Monday: Mon AM (147.50) vs Fri AM (145.00) = +₹2.50 ▲
-  const prevForMonAm = findPreviousSameSessionIbjaSnapshot([friAm, friPm, monAm], monAm);
-  assert.equal(prevForMonAm?.session, "AM");
-  const monAmMove = computeDailyPriceMovement(
-    { metal_type: "SILVER", purity: "999", rate_date: monAm.business_date, session: "AM", pricing_basis: IBJA_SILVER_PRICING_BASIS, rate_per_gram: monAm.rate_per_gram_999 },
-    { metal_type: "SILVER", purity: "999", rate_date: prevForMonAm!.business_date, session: "AM", pricing_basis: IBJA_SILVER_PRICING_BASIS, rate_per_gram: prevForMonAm!.rate_per_gram_999 }
-  );
-  assert.equal(monAmMove?.formatted_change, "+₹2.50 ▲");
-
-  // NEVER mix AM and PM
-  assert.equal(
-    computeDailyPriceMovement(
-      { metal_type: "SILVER", purity: "999", rate_date: "2026-12-28", session: "PM", pricing_basis: IBJA_SILVER_PRICING_BASIS, rate_per_gram: 147.8 },
-      { metal_type: "SILVER", purity: "999", rate_date: "2026-12-25", session: "AM", pricing_basis: IBJA_SILVER_PRICING_BASIS, rate_per_gram: 145.0 }
-    ),
-    null
-  );
-
-  // Down and Unchanged formatting (Unicode minus \u2212)
   const downMove = computeDailyPriceMovement(
-    { metal_type: "GOLD", purity: "24K", rate_date: "2026-12-29", session: "DAILY_10AM_IST", pricing_basis: "ACTUAL_CONFIGURED_DOMESTIC_REFERENCE", rate_per_gram: 12495.5 },
-    { metal_type: "GOLD", purity: "24K", rate_date: "2026-12-28", session: "DAILY_10AM_IST", pricing_basis: "ACTUAL_CONFIGURED_DOMESTIC_REFERENCE", rate_per_gram: 12595.5 }
+    { metal_type: "GOLD", purity: "24K", rate_date: "2026-12-31", session: "DAILY_10AM_IST", pricing_basis: "ACTUAL_CONFIGURED_DOMESTIC_REFERENCE", rate_per_gram: 12342.31 },
+    { metal_type: "GOLD", purity: "24K", rate_date: "2026-12-30", session: "DAILY_10AM_IST", pricing_basis: "ACTUAL_CONFIGURED_DOMESTIC_REFERENCE", rate_per_gram: 12442.31 }
   );
   assert.equal(downMove?.direction, "DOWN");
   assert.equal(downMove?.formatted_change, "\u2212₹100.00 ▼");
 
   const flatMove = computeDailyPriceMovement(
-    { metal_type: "GOLD", purity: "24K", rate_date: "2026-12-29", session: "DAILY_10AM_IST", pricing_basis: "ACTUAL_CONFIGURED_DOMESTIC_REFERENCE", rate_per_gram: 12595.5 },
-    { metal_type: "GOLD", purity: "24K", rate_date: "2026-12-28", session: "DAILY_10AM_IST", pricing_basis: "ACTUAL_CONFIGURED_DOMESTIC_REFERENCE", rate_per_gram: 12595.5 }
+    { metal_type: "SILVER", purity: "999", rate_date: "2026-12-31", session: "DAILY_10AM_IST", pricing_basis: "ACTUAL_CONFIGURED_DOMESTIC_REFERENCE", rate_per_gram: 144.01 },
+    { metal_type: "SILVER", purity: "999", rate_date: "2026-12-30", session: "DAILY_10AM_IST", pricing_basis: "ACTUAL_CONFIGURED_DOMESTIC_REFERENCE", rate_per_gram: 144.01 }
   );
   assert.equal(flatMove?.direction, "UNCHANGED");
   assert.equal(flatMove?.formatted_change, "₹0.00 —");
 
-  // NEVER mix international spot vs domestic reference, or stale snapshots
   assert.equal(
     computeDailyPriceMovement(
-      { metal_type: "GOLD", purity: "24K", rate_date: "2026-12-28", session: "DAILY_10AM_IST", pricing_basis: "ACTUAL_CONFIGURED_DOMESTIC_REFERENCE", rate_per_gram: 12595.5 },
-      { metal_type: "GOLD", purity: "24K", rate_date: "2026-12-27", session: "DAILY_10AM_IST", pricing_basis: "INTERNATIONAL_SPOT_INR_UNCHANGED", rate_per_gram: 10819.53 }
+      { metal_type: "SILVER", purity: "999", rate_date: "2026-12-30", session: "DAILY_10AM_IST", pricing_basis: "ACTUAL_CONFIGURED_DOMESTIC_REFERENCE", rate_per_gram: 144.01 },
+      { metal_type: "SILVER", purity: "999", rate_date: "2026-12-29", session: "DAILY_10AM_IST", pricing_basis: "INTERNATIONAL_SPOT_INR_UNCHANGED", rate_per_gram: 123.70 }
     ),
     null
   );
   assert.equal(
     computeDailyPriceMovement(
-      { metal_type: "SILVER", purity: "999", rate_date: "2026-12-28", session: "PM", pricing_basis: IBJA_SILVER_PRICING_BASIS, rate_per_gram: 147.8, is_stale: true },
-      { metal_type: "SILVER", purity: "999", rate_date: "2026-12-25", session: "PM", pricing_basis: IBJA_SILVER_PRICING_BASIS, rate_per_gram: 146.8 }
+      { metal_type: "SILVER", purity: "999", rate_date: "2026-12-31", session: "DAILY_10AM_IST", pricing_basis: "ACTUAL_CONFIGURED_DOMESTIC_REFERENCE", rate_per_gram: 145.01, is_stale: true },
+      { metal_type: "SILVER", purity: "999", rate_date: "2026-12-30", session: "DAILY_10AM_IST", pricing_basis: "ACTUAL_CONFIGURED_DOMESTIC_REFERENCE", rate_per_gram: 144.01 }
     ),
     null
   );
 });
 
-test("/rates/latest reports IBJA unavailability honestly before migration and computes Gold & IBJA Silver daily movement across weekends when present", async () => {
-  // Case 1: Existing remote D1 without ibja_silver_daily_rates table -> never labels GoldAPI Silver as IBJA
-  const dbNoIbja = new MockD1Database();
-  dbNoIbja.simulateMissingIbjaTable = true;
-  const envNoIbja = makeEnv(dbNoIbja);
-  const dec28 = new Date("2026-12-28T05:00:00Z");
+test("/rates/latest, /rates/on-date, and /rates/history expose consistent Gold & Silver domestic pricing and daily movement without any legacy benchmark references", async () => {
+  const db = new MockD1Database();
+  const env = makeEnv(db, {
+    GOLD_PRICING_EFFECTIVE_DATE: "2026-12-28",
+    SILVER_PRICING_EFFECTIVE_DATE: "2026-12-28"
+  });
+  const dec30 = new Date("2026-12-30T05:00:00Z");
 
-  await dbNoIbja
-    .prepare(
-      `INSERT OR IGNORE INTO daily_metal_rates (
-         metal_type, snapshot_date_ist, provider_timestamp_ms, captured_timestamp_ms,
-         currency, price_gram_24k, price_gram_22k, price_gram_20k, price_gram_18k, price_gram_14k,
-         price_gram_999, provider_name, response_status, snapshot_version
-       ) VALUES (?, ?, ?, ?, 'INR', ?, ?, ?, ?, ?, ?, ?, 'OK', 1)`
-    )
-    .bind("GOLD", "2026-12-28", 1798432200000, 1798432200000, 10819.5332, 9917.9054, 9016.2777, 8114.6499, 6311.3944, 10819.5332, "goldapi.io")
-    .run();
-  await dbNoIbja
-    .prepare(
-      `INSERT OR IGNORE INTO daily_metal_rates (
-         metal_type, snapshot_date_ist, provider_timestamp_ms, captured_timestamp_ms,
-         currency, price_gram_24k, price_gram_22k, price_gram_20k, price_gram_18k, price_gram_14k,
-         price_gram_999, provider_name, response_status, snapshot_version
-       ) VALUES (?, ?, ?, ?, 'INR', ?, ?, ?, ?, ?, ?, ?, 'OK', 1)`
-    )
-    .bind("SILVER", "2026-12-28", 1798432200000, 1798432200000, 101.25, null, null, null, null, 101.25, "goldapi.io")
-    .run();
+  // Fail closed when SILVER config is missing
+  const missingSilverEnv = makeEnv(db, { SILVER_AIDC_RATE_PERCENT: undefined });
+  const badSilverResp = await handleRequest(new Request("https://worker.example/rates/latest"), missingSilverEnv, dec30);
+  assert.equal(badSilverResp.status, 500);
+  const badSilverJson = (await badSilverResp.json()) as { error: string };
+  assert.equal(badSilverJson.error, "MISSING_SILVER_PRICING_CONFIG");
 
-  const noIbjaResp = await handleRequest(new Request("https://worker.example/rates/latest"), envNoIbja, dec28);
-  assert.equal(noIbjaResp.status, 200);
-  const noIbjaJson = (await noIbjaResp.json()) as {
-    gold: { daily_change: null };
-    silver: { price_gram_999: number; pricing_basis: string; ibja_status: string; ibja_domestic_reference: null; daily_change: null };
-    ibjaSilver: { status: string; daily_change: null };
+  const insertDaily = async (metal: "GOLD" | "SILVER", date: string, price: number) => {
+    const isGold = metal === "GOLD";
+    await db
+      .prepare(
+        `INSERT OR IGNORE INTO daily_metal_rates (
+           metal_type, snapshot_date_ist, provider_timestamp_ms, captured_timestamp_ms,
+           currency, price_gram_24k, price_gram_22k, price_gram_20k, price_gram_18k, price_gram_14k,
+           price_gram_999, provider_name, response_status, snapshot_version
+         ) VALUES (?, ?, ?, ?, 'INR', ?, ?, ?, ?, ?, ?, ?, 'OK', 1)`
+      )
+      .bind(
+        metal,
+        date,
+        1798605000000,
+        1798605000000,
+        price,
+        isGold ? Number(((price * 22) / 24).toFixed(4)) : null,
+        isGold ? Number(((price * 20) / 24).toFixed(4)) : null,
+        isGold ? Number(((price * 18) / 24).toFixed(4)) : null,
+        isGold ? Number(((price * 14) / 24).toFixed(4)) : null,
+        price,
+        "goldapi.io"
+      )
+      .run();
   };
-  assert.equal(noIbjaJson.gold.daily_change, null);
-  assert.equal(noIbjaJson.silver.price_gram_999, 101.25);
-  assert.equal(noIbjaJson.silver.pricing_basis, "INTERNATIONAL_SPOT_INR_UNCHANGED");
-  assert.equal(noIbjaJson.silver.ibja_status, IBJA_SILVER_UNAVAILABLE_STATUS);
-  assert.equal(noIbjaJson.silver.ibja_domestic_reference, null);
-  assert.equal(noIbjaJson.silver.daily_change, null);
-  assert.equal(noIbjaJson.ibjaSilver.status, IBJA_SILVER_UNAVAILABLE_STATUS);
 
-  // Case 2: Post-effective-date Gold & IBJA Silver rows across a weekend (Fri 2026-12-28 -> Mon 2026-12-31)
-  const dbWithIbja = new MockD1Database();
-  const envWithIbja = makeEnv(dbWithIbja);
-  const dec31 = new Date("2026-12-31T05:00:00Z");
+  // Seed Fri 2026-12-28 (weekend gap) and Mon 2026-12-30
+  await insertDaily("GOLD", "2026-12-28", 10587.937);
+  await insertDaily("GOLD", "2026-12-30", 10687.937);
+  await insertDaily("SILVER", "2026-12-28", 125.7032);
+  await insertDaily("SILVER", "2026-12-30", 123.7032);
 
-  await dbWithIbja
-    .prepare(
-      `INSERT OR IGNORE INTO daily_metal_rates (
-         metal_type, snapshot_date_ist, provider_timestamp_ms, captured_timestamp_ms,
-         currency, price_gram_24k, price_gram_22k, price_gram_20k, price_gram_18k, price_gram_14k,
-         price_gram_999, provider_name, response_status, snapshot_version
-       ) VALUES (?, ?, ?, ?, 'INR', ?, ?, ?, ?, ?, ?, ?, 'OK', 1)`
-    )
-    .bind("GOLD", "2026-12-28", 1798432200000, 1798432200000, 10000, 9166.6667, 8333.3333, 7500, 5833.3333, 10000, "goldapi.io")
-    .run();
-  await dbWithIbja
-    .prepare(
-      `INSERT OR IGNORE INTO daily_metal_rates (
-         metal_type, snapshot_date_ist, provider_timestamp_ms, captured_timestamp_ms,
-         currency, price_gram_24k, price_gram_22k, price_gram_20k, price_gram_18k, price_gram_14k,
-         price_gram_999, provider_name, response_status, snapshot_version
-       ) VALUES (?, ?, ?, ?, 'INR', ?, ?, ?, ?, ?, ?, ?, 'OK', 1)`
-    )
-    .bind("GOLD", "2026-12-31", 1798691400000, 1798691400000, 10100, 9258.3333, 8416.6667, 7575, 5891.6667, 10100, "goldapi.io")
-    .run();
-  await dbWithIbja
-    .prepare(
-      `INSERT OR IGNORE INTO daily_metal_rates (
-         metal_type, snapshot_date_ist, provider_timestamp_ms, captured_timestamp_ms,
-         currency, price_gram_24k, price_gram_22k, price_gram_20k, price_gram_18k, price_gram_14k,
-         price_gram_999, provider_name, response_status, snapshot_version
-       ) VALUES (?, ?, ?, ?, 'INR', ?, ?, ?, ?, ?, ?, ?, 'OK', 1)`
-    )
-    .bind("SILVER", "2026-12-31", 1798691400000, 1798691400000, 101.25, null, null, null, null, 101.25, "goldapi.io")
-    .run();
-
-  dbWithIbja.ibjaSilverRates.push(
-    { business_date: "2026-12-28", session: "PM", currency: "INR", rate_per_kg_inr: 150000, rate_per_gram_999: 150.0, pricing_basis: IBJA_SILVER_PRICING_BASIS, source: "ibja_authorized_api", captured_timestamp_ms: 1798432200000 },
-    { business_date: "2026-12-28", session: "AM", currency: "INR", rate_per_kg_inr: 149000, rate_per_gram_999: 149.0, pricing_basis: IBJA_SILVER_PRICING_BASIS, source: "ibja_authorized_api", captured_timestamp_ms: 1798425000000 },
-    { business_date: "2026-12-31", session: "PM", currency: "INR", rate_per_kg_inr: 147800, rate_per_gram_999: 147.8, pricing_basis: IBJA_SILVER_PRICING_BASIS, source: "ibja_authorized_api", captured_timestamp_ms: 1798691400000 }
-  );
-
-  const okResp = await handleRequest(new Request("https://worker.example/rates/latest"), envWithIbja, dec31);
-  assert.equal(okResp.status, 200);
-  const okJson = (await okResp.json()) as {
-    gold: { daily_change: { direction: string; change_amount: number; formatted_change: string } };
+  // 1) /rates/latest
+  const latestResp = await handleRequest(new Request("https://worker.example/rates/latest"), env, dec30);
+  assert.equal(latestResp.status, 200);
+  const latestRawText = await latestResp.text();
+  assert.equal(latestRawText.toLowerCase().includes("ibja"), false);
+  const latestJson = JSON.parse(latestRawText) as {
+    goldPricingConfigVersion: string;
+    silverPricingConfigVersion: string;
+    gold: {
+      price_gram_24k: number;
+      international_spot: { price_gram_24k: number };
+      india_domestic_reference: { display_price_gram_24k: number };
+      previous_domestic_reference: { rate_date: string; display_price_gram_24k: number };
+      daily_change: { direction: string; change_amount: number; formatted_change: string };
+      session: string;
+    };
     silver: {
       price_gram_999: number;
-      ibja_status: string;
-      session: string;
-      ibja_domestic_reference: { rate_per_gram_999: number; gold_multiplier_applied: boolean };
+      international_spot: { price_gram_999: number };
+      india_domestic_reference: { display_price_gram_999: number };
+      previous_domestic_reference: { rate_date: string; display_price_gram_999: number };
       daily_change: { direction: string; change_amount: number; formatted_change: string };
+      session: string;
     };
   };
-  // Gold: (10100 - 10000) * 1.164145 = +116.4145 -> +₹116.41 ▲
-  assert.equal(okJson.gold.daily_change.direction, "UP");
-  assert.equal(okJson.gold.daily_change.change_amount, 116.41);
-  assert.equal(okJson.gold.daily_change.formatted_change, "+₹116.41 ▲");
-  // Silver GoldAPI spot untouched; IBJA Silver PM vs prior PM = 147.80 - 150.00 = −₹2.20 ▼
-  assert.equal(okJson.silver.price_gram_999, 101.25);
-  assert.equal(okJson.silver.ibja_status, "AVAILABLE");
-  assert.equal(okJson.silver.session, "PM");
-  assert.equal(okJson.silver.ibja_domestic_reference.rate_per_gram_999, 147.8);
-  assert.equal(okJson.silver.ibja_domestic_reference.gold_multiplier_applied, false);
-  assert.equal(okJson.silver.daily_change.direction, "DOWN");
-  assert.equal(okJson.silver.daily_change.change_amount, -2.2);
-  assert.equal(okJson.silver.daily_change.formatted_change, "\u2212₹2.20 ▼");
+  assert.equal(latestJson.gold.price_gram_24k, 12442.3084);
+  assert.equal(latestJson.gold.india_domestic_reference.display_price_gram_24k, 12442.31);
+  assert.equal(latestJson.gold.session, "DAILY_10AM_IST");
+  assert.equal(latestJson.gold.previous_domestic_reference.rate_date, "2026-12-28");
+  assert.equal(latestJson.gold.daily_change.direction, "UP");
+  // Displayed 2dp delta: 12442.31 - 12325.89 = +₹116.42 ▲
+  assert.equal(latestJson.gold.daily_change.change_amount, 116.42);
+  assert.equal(latestJson.gold.daily_change.formatted_change, "+₹116.42 ▲");
+
+  assert.equal(latestJson.silver.price_gram_999, 144.0085);
+  assert.equal(latestJson.silver.international_spot.price_gram_999, 123.7032);
+  assert.equal(latestJson.silver.india_domestic_reference.display_price_gram_999, 144.01);
+  assert.equal(latestJson.silver.session, "DAILY_10AM_IST");
+  assert.equal(latestJson.silver.previous_domestic_reference.rate_date, "2026-12-28");
+  assert.equal(latestJson.silver.daily_change.direction, "DOWN");
+  // (123.7032 - 125.7032) * 1.164145 = -2.32829 -> −₹2.33 ▼
+  assert.equal(latestJson.silver.daily_change.change_amount, -2.33);
+  assert.equal(latestJson.silver.daily_change.formatted_change, "\u2212₹2.33 ▼");
+
+  // 2) /rates/on-date for Silver 2026-12-30
+  const onDateResp = await handleRequest(new Request("https://worker.example/rates/on-date?metal=SILVER&date=2026-12-30"), env, dec30);
+  assert.equal(onDateResp.status, 200);
+  const onDateText = await onDateResp.text();
+  assert.equal(onDateText.toLowerCase().includes("ibja"), false);
+  const onDateJson = JSON.parse(onDateText) as {
+    snapshot: {
+      price_gram_999: number;
+      india_domestic_reference: { display_price_gram_999: number };
+      daily_change: { direction: string; formatted_change: string };
+    };
+  };
+  assert.equal(onDateJson.snapshot.price_gram_999, 144.0085);
+  assert.equal(onDateJson.snapshot.india_domestic_reference.display_price_gram_999, 144.01);
+  assert.equal(onDateJson.snapshot.daily_change.formatted_change, "\u2212₹2.33 ▼");
+
+  // 3) /rates/history for Silver daily mode includes daily_change on second row and null on first
+  const histResp = await handleRequest(new Request("https://worker.example/rates/history?from=2026-12-28&to=2026-12-30&metal=SILVER"), env, dec30);
+  assert.equal(histResp.status, 200);
+  const histText = await histResp.text();
+  assert.equal(histText.toLowerCase().includes("ibja"), false);
+  const histJson = JSON.parse(histText) as {
+    silverPricingConfigVersion: string;
+    snapshots: Array<{
+      rate_date: string;
+      price_gram_999: number;
+      daily_change: { formatted_change: string } | null;
+    }>;
+  };
+  assert.equal(histJson.silverPricingConfigVersion, "in-silver-2026-12-30-v1");
+  assert.equal(histJson.snapshots.length, 2);
+  assert.equal(histJson.snapshots[0].daily_change, null);
+  assert.equal(histJson.snapshots[1].price_gram_999, 144.0085);
+  assert.equal(histJson.snapshots[1].daily_change?.formatted_change, "\u2212₹2.33 ▼");
 });
-
-
