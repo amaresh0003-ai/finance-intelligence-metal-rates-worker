@@ -13,7 +13,7 @@ MONTHLY_REQUEST_LIMIT = "120"
 PROVIDER_NAME = "goldapi.io"
 HISTORICAL_START_DATE = "2020-01-01"
 
-# Non-secret India Domestic Gold Reference Rate configuration (applies to GOLD responses only; SILVER unchanged).
+# Non-secret India Domestic Gold Reference Rate configuration (applies to GOLD responses only).
 # Multiplier = (1 + BCD/100 + AIDC/100) * (1 + DOMESTIC_MARKET_ADJUSTMENT/100) = 1.15 * 1.0123 = 1.164145
 # Note: DOMESTIC_MARKET_ADJUSTMENT is a market-calibration adjustment, NOT a government tax.
 GOLD_BCD_RATE_PERCENT = "10"
@@ -21,6 +21,15 @@ GOLD_AIDC_RATE_PERCENT = "5"
 GOLD_DOMESTIC_MARKET_ADJUSTMENT_PERCENT = "1.23"
 GOLD_PRICING_CONFIG_VERSION = "in-gold-2026-12-28-v1"
 GOLD_PRICING_EFFECTIVE_DATE = "2026-12-28"
+
+# Non-secret India Domestic Silver Reference Rate configuration (independent of Gold; initially identical values).
+# Multiplier = (1 + BCD/100 + AIDC/100) * (1 + DOMESTIC_MARKET_ADJUSTMENT/100) = 1.15 * 1.0123 = 1.164145
+# Note: DOMESTIC_MARKET_ADJUSTMENT is a market-calibration adjustment, NOT a government tax.
+SILVER_BCD_RATE_PERCENT = "10"
+SILVER_AIDC_RATE_PERCENT = "5"
+SILVER_DOMESTIC_MARKET_ADJUSTMENT_PERCENT = "1.23"
+SILVER_PRICING_CONFIG_VERSION = "in-silver-2026-12-30-v1"
+SILVER_PRICING_EFFECTIVE_DATE = "2026-12-30"
 
 # Existing D1 database binding (apply additive schema with --remote --file=schema.sql):
 [[d1_databases]]
@@ -31,8 +40,3 @@ database_id = "578a3703-2c80-4d9c-ad71-bbc65cd3165a"
 # Store sensitive credentials ONLY in Cloudflare Worker Secrets (never in wrangler.toml, Android, or GitHub):
 #   wrangler secret put GOLDAPI_API_KEY
 #   wrangler secret put HISTORY_BACKFILL_TOKEN
-#
-# Optional future authorized IBJA Silver 999 subscription API (no free public API exists):
-#   Add non-secret var IBJA_SILVER_API_URL in [vars] ONLY after subscribing to an authorized feed.
-#   wrangler secret put IBJA_API_KEY
-

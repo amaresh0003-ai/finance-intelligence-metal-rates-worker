@@ -20,35 +20,44 @@
   - `GET /rates/history?days=90` (or `?from=YYYY-MM-DD&to=YYYY-MM-DD&metal=GOLD|SILVER|ALL&aggregation=daily|monthly`)
   - `GET /rates/on-date?metal=GOLD|SILVER&date=YYYY-MM-DD`
 
-## India Domestic Gold Reference Rate Configuration
-Raw GoldAPI international INR-per-gram spot prices are preserved untouched in D1. For `GOLD` API responses, the Worker calculates the domestic reference rate at serialization time from non-secret `[vars]` in `wrangler.toml`:
+## India Gold & Silver Reference Rate Configuration
+GoldAPI (`goldapi.io`) is the **sole provider** for both Gold and Silver. Raw GoldAPI international INR-per-gram spot prices are preserved untouched in D1. For both `GOLD` and `SILVER` API responses, the Worker calculates the domestic reference rate at serialization time from independent non-secret `[vars]` in `wrangler.toml`:
 
+**Gold (`GOLD_*`):**
 - `GOLD_BCD_RATE_PERCENT = "10"` (Basic Customs Duty, 10%)
 - `GOLD_AIDC_RATE_PERCENT = "5"` (AIDC, 5%)
 - `GOLD_DOMESTIC_MARKET_ADJUSTMENT_PERCENT = "1.23"` (separate market-calibration adjustment, not a government tax)
 - `GOLD_PRICING_CONFIG_VERSION = "in-gold-2026-12-28-v1"`
 - `GOLD_PRICING_EFFECTIVE_DATE = "2026-12-28"`
 
-Formula (additive customs duty base per Indian customs law):
+**Silver (`SILVER_*`, independent configuration, initially identical values):**
+- `SILVER_BCD_RATE_PERCENT = "10"` (Basic Customs Duty, 10%)
+- `SILVER_AIDC_RATE_PERCENT = "5"` (AIDC, 5%)
+- `SILVER_DOMESTIC_MARKET_ADJUSTMENT_PERCENT = "1.23"` (separate market-calibration adjustment, not a government tax)
+- `SILVER_PRICING_CONFIG_VERSION = "in-silver-2026-12-30-v1"`
+- `SILVER_PRICING_EFFECTIVE_DATE = "2026-12-30"`
+
+Formula (additive customs duty base + separate market-calibration factor):
 ```
 multiplier = (1 + BCD/100 + AIDC/100) * (1 + DOMESTIC_MARKET_ADJUSTMENT/100)
            = 1.15 * 1.0123 = 1.164145
+Domestic Reference Price = GoldAPI INR Price per Gram * 1.164145
 ```
-`SILVER` responses are never adjusted. Pre-effective-date historical records keep raw international spot at the top level and separately attach `india_domestic_reference` marked `MODELLED_HISTORICAL_DOMESTIC_REFERENCE`.
+Examples (30-Dec-2026):
+- Gold: `₹10,687.937 × 1.164145 = ₹12,442.31/g`
+- Silver: `₹123.7032 × 1.164145 = ₹144.01/g`
 
-To update parameters later without rebuilding Android, edit those `[vars]` in `wrangler.toml` (bump `GOLD_PRICING_CONFIG_VERSION` and `GOLD_PRICING_EFFECTIVE_DATE`) and run `npx wrangler deploy`.
+No USD/INR conversion is re-applied (GoldAPI responses are already INR), and the multiplier is never applied twice. Pre-effective-date historical records keep raw international spot at the top level and separately attach `india_domestic_reference` marked `MODELLED_HISTORICAL_DOMESTIC_REFERENCE`.
 
-## IBJA Silver 999 Domestic Reference Pricing
-- **Verified Source Status:** Neither `https://ibja.co/` nor `https://www.ibjarates.com/` provides a free, authorized public JSON API. Official IBJA Silver 999 AM/PM benchmark rates require an authorized paid subscription feed.
-- **No Fabrication / No Scraping:** The Worker never scrapes `ibjarates.com`, never invents an API endpoint, and never labels GoldAPI international spot Silver as IBJA.
-- **Conversion:** When verified rows exist in the additive D1 table `ibja_silver_daily_rates` (keyed by `(business_date, session)` with `session IN ('AM', 'PM')`), the Worker converts INR-per-kg to INR-per-gram via exact BigInt math (`rate_per_kg / 1000`, e.g., `₹147,800/kg → ₹147.80/g`) with **no** Gold BCD/AIDC/1.23% multiplier, GST, or premiums.
-- **Session Selection:** Prefers `PM`; falls back to `AM` only when `PM` is unavailable on the latest business day.
-- **When Unavailable:** `/rates/latest` returns `ibja_status: "UNAVAILABLE_NO_AUTHORIZED_SOURCE"` and keeps GoldAPI international Silver spot unchanged.
+To update Gold or Silver parameters independently later without rebuilding Android, edit the matching `[vars]` in `wrangler.toml` (bump `*_PRICING_CONFIG_VERSION` and `*_PRICING_EFFECTIVE_DATE`) and run `npx wrangler deploy`.
 
 ## Daily Price Movement (Gold & Silver)
-- `GET /rates/latest` returns `daily_change` comparing today's valid domestic reference rate against the previous available valid business-day domestic reference rate (handles weekends/holidays automatically).
-- Strictly enforces same metal, same purity, same domestic `pricing_basis`, and same `session` (`DAILY_10AM_IST`-to-`DAILY_10AM_IST` for Gold; `PM`-to-`PM` or `AM`-to-`AM` for IBJA Silver). Never mixes AM/PM, international spot vs domestic, or stale/invalid values.
+- `GET /rates/latest`, `GET /rates/history`, and `GET /rates/on-date` return consistent `international_spot`, `india_domestic_reference`, `pricing_config`, `previous_domestic_reference`, and `daily_change` fields for both Gold and Silver.
+- `daily_change` compares the current valid domestic reference rate against the previous available valid business-day domestic reference rate (handles weekends/holidays automatically).
+- Strictly enforces same metal, same purity (`24K` Gold / `999` Silver), same currency (`INR`), same unit (`INR_PER_GRAM`), same domestic `pricing_basis`, and same `session` (`DAILY_10AM_IST`). Never mixes raw spot vs domestic, or stale/invalid values.
 
+## Legacy D1 Table Note
+The Worker no longer creates, references, or queries any separate third-party benchmark table. If an older remote D1 database already contains an unused legacy table from an earlier revision, leave it untouched rather than running destructive `DROP` statements.
 
 ## Deployment Steps (run on your machine)
 ```bash

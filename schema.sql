@@ -80,22 +80,7 @@ CREATE TABLE IF NOT EXISTS api_quota_usage (
   last_request_ms INTEGER NOT NULL DEFAULT 0
 );
 
--- Optional additive table for authorized IBJA Silver 999 domestic benchmark snapshots (AM / PM).
--- Kept strictly separate from GoldAPI international spot rows so GoldAPI data is never labelled as IBJA.
--- Duplicate business-day sessions are prevented via UNIQUE (business_date, session).
-CREATE TABLE IF NOT EXISTS ibja_silver_daily_rates (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  business_date TEXT NOT NULL, -- YYYY-MM-DD (IST)
-  session TEXT NOT NULL CHECK (session IN ('AM', 'PM')),
-  currency TEXT NOT NULL CHECK (currency = 'INR'),
-  rate_per_kg_inr REAL NOT NULL CHECK (rate_per_kg_inr > 0),
-  rate_per_gram_999 REAL NOT NULL CHECK (rate_per_gram_999 > 0),
-  source TEXT NOT NULL DEFAULT 'ibja_authorized_api',
-  pricing_basis TEXT NOT NULL DEFAULT 'IBJA_SILVER_999_DOMESTIC_REFERENCE',
-  captured_timestamp_ms INTEGER NOT NULL DEFAULT 0,
-  UNIQUE (business_date, session)
-);
-
-CREATE INDEX IF NOT EXISTS idx_ibja_silver_lookup
-  ON ibja_silver_daily_rates (business_date DESC, session DESC);
-
+-- Note: GoldAPI (goldapi.io) is the sole provider for both Gold and Silver.
+-- No separate provider table is created or queried by the Worker.
+-- Any previously created legacy table in an existing remote D1 database is intentionally
+-- NOT dropped here to avoid destructive migrations and preserve historical records.
